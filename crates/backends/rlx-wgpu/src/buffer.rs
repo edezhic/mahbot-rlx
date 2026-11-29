@@ -1656,6 +1656,16 @@ pub(crate) fn kv_row_dst(base: usize, pos: usize, row_bytes: usize) -> usize {
     base + pos * row_bytes
 }
 
+/// The rows an append writes, one per index of the dims before `axis`: 1 for a one-cache
+/// decode, the lane count for a decode of independent lanes. [`kv_row_bytes`]'s companion.
+pub(crate) fn kv_row_outer(shape: &Shape, axis: usize) -> usize {
+    shape.dims()[..axis]
+        .iter()
+        .map(|d| d.unwrap_static())
+        .product::<usize>()
+        .max(1)
+}
+
 /// The f16 mirror of the arena — the f16 shadow a matmul weight is read from: a
 /// second buffer holding an f16 image of the values uploaded into the f32 arena,
 /// at half the byte offset (`f16_off = f32_off / 2`), so a multiply with an
@@ -3445,11 +3455,10 @@ impl Arena {
             .iter()
             .flat_map(|(&member, &root)| [member, root])
             .collect();
-        // Every append's destination interval — its storage root, start and row
-        // width — and every node that reads a cache root: both over the whole graph,
-        // before any other term, because an append that keeps its copy writes the
-        // same bytes and a reader sees them wherever it stands, so neither is a
-        // property of the move alone.
+        // Every append's destination interval — its storage root, start and span — and every
+        // node that reads a cache root: both over the whole graph, before any other term,
+        // because an append that keeps its copy writes the same bytes and a reader sees them
+        // wherever it stands, so neither is a property of the move alone.
         let mut dests: HashMap<NodeId, (NodeId, usize, usize)> = HashMap::new();
         let mut readers: HashMap<NodeId, Vec<u32>> = HashMap::new();
         for node in graph.nodes() {
@@ -3467,15 +3476,31 @@ impl Arena {
             let row_bytes = kv_row_bytes(&graph.node(node.inputs[0]).shape, axis);
             let dst = kv_row_dst(base, pos, row_bytes);
             let root = storage_root(graph, graph.node(node.inputs[0])).id;
-            dests.insert(node.id, (root, dst, row_bytes));
+            // An append over more than one outer row writes `outer` strided rows, not
+            // one, so its interval is that whole span: a second writer of any of them
+            // is caught, and the move below is refused for it.
+            let shape = &graph.node(node.inputs[0]).shape;
+            let outer = kv_row_outer(shape, axis);
+            let span = if outer > 1 {
+                let stride = shape.dim(axis).unwrap_static() * row_bytes;
+                (outer - 1) * stride + row_bytes
+            } else {
+                row_bytes
+            };
+            dests.insert(node.id, (root, dst, span));
         }
         // root → where its slot would move; `None` once two appends name it.
         let mut wanted: HashMap<NodeId, Option<usize>> = HashMap::new();
         for node in graph.nodes() {
-            let Op::KvAppend { .. } = node.op else {
+            let Op::KvAppend { axis, .. } = node.op else {
                 continue;
             };
             let cache = graph.node(node.inputs[0]);
+            // A multi-outer append writes one strided row per outer index, and a
+            // producer cannot be moved onto several destinations: it keeps its copies.
+            if kv_row_outer(&cache.shape, axis) > 1 {
+                continue;
+            }
             let cache_root = storage_root(graph, cache);
             let row = storage_root(graph, graph.node(node.inputs[1]));
             // The cache's storage must have no *later* writer. An input,
@@ -3509,11 +3534,12 @@ impl Arena {
             {
                 continue;
             }
-            // The destination and width the pre-pass computed for this append, so
-            // the two passes cannot disagree about either. Every lookup here can
-            // miss: an elided view has no slot, a parked operand lives in the
-            // weight buffer's tagged byte space. A miss is a refusal, not a panic.
-            let Some(&(_, dst, row_bytes)) = dests.get(&node.id) else {
+            // The destination and span the pre-pass computed for this append, so the two passes
+            // cannot disagree about either. Every lookup here can miss: an elided view has no
+            // slot, a parked operand lives in the weight buffer's tagged byte space. A miss is a
+            // refusal, not a panic. The span is the row's own width here, because a multi-outer
+            // append left at the loop above.
+            let Some(&(_, dst, span)) = dests.get(&node.id) else {
                 continue;
             };
             if !self.offsets.contains_key(&row.id) {
@@ -3526,7 +3552,7 @@ impl Arena {
             let unique = dests
                 .values()
                 .filter(|(root, lo, rb)| {
-                    *root == cache_root.id && *lo < dst + row_bytes && dst < lo + rb
+                    *root == cache_root.id && *lo < dst + span && dst < lo + rb
                 })
                 .count()
                 == 1;
@@ -3540,9 +3566,9 @@ impl Arena {
             };
             if !unique
                 || !unread
-                || self.lens.get(&row.id).copied() != Some(row_bytes)
+                || self.lens.get(&row.id).copied() != Some(span)
                 || (dst as u64) < cache_lo
-                || dst as u64 + row_bytes as u64 > cache_hi
+                || dst as u64 + span as u64 > cache_hi
             {
                 continue;
             }

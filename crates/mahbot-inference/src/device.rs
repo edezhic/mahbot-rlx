@@ -409,6 +409,12 @@ pub fn settled() -> &'static str {
     }
 }
 
+/// Whether this run reads the graphics device's routes: the device it compiles for ([`of`]) is
+/// the graphics one, which an undecided run answers with the device it will try first.
+pub(crate) fn on_gpu() -> bool {
+    of() == Device::Gpu
+}
+
 /// Settle the run's device, saying it once per process: the device, and — for a forced
 /// choice or a fallback — why it is that one. The first call is the decision; a later one
 /// finds it made and says nothing.

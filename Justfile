@@ -407,9 +407,9 @@ product_features := "mahbot-rlx-pkg/zstd-native"
 # lib unit tests, doctests, examples and auto-discovered test files from every
 # run.
 #
-# `mahbot-inference` gates seventeen more targets behind its own `hand-run`
+# `mahbot-inference` gates twenty-two more targets behind its own `hand-run`
 # feature rather than `backend-tests`: every test in them is `#[ignore]`d, so
-# ungated this run links and executes seventeen binaries that run nothing. `just
+# ungated this run links and executes twenty-two binaries that run nothing. `just
 # test-workspace` and `just lint` enable that feature.
 #
 # No `-j` cap, on either platform: cargo runs test binaries strictly one at a
@@ -454,7 +454,7 @@ test:
 # red out of the box is not a gate: a sync reads the red as a regression and
 # chases it.
 #
-# One gated set is reached on purpose: `mahbot-inference`'s seventeen hand-run targets
+# One gated set is reached on purpose: `mahbot-inference`'s twenty-two hand-run targets
 # are behind that crate's `hand-run` feature so the routine run does not link
 # binaries that execute nothing, and `--features mahbot-inference/hand-run` below
 # is what keeps this whole-set run's coverage where it was.
@@ -736,7 +736,7 @@ lint: lint-features
     # `backend-tests`: the default test selection is a fast smoke set, and
     # `required-features` hides every gated target from `--all-targets` too —
     # without it they would not be type-checked by `just lint` at all. `hand-run`
-    # is the same for `mahbot-inference`'s seventeen hand-run targets.
+    # is the same for `mahbot-inference`'s twenty-two hand-run targets.
     cargo clippy --all-targets --features backend-tests,hand-run -- -D warnings
 
 # Every member but the binding crates (`bindings_excl`), once per upstream sync
@@ -1572,20 +1572,23 @@ lint-mahbot:
     cargo clippy -p mahbot-inference --features bench,hand-run --all-targets -- -D warnings
 
 # The model-gated targets nothing routine reaches: the product checks the stand
-# never runs, their processor counterpart (a target of its own, because the
-# device switch they set is process-global) and the synthesis census whose arms
-# assert the predictor frame's schedule. Every test is `#[ignore]`d, and one whose
-# input is absent prints why and returns, so this is safe on a machine with no
-# installed tree.
+# never runs, the decode's lanes, their processor counterpart (a target of its own,
+# because the device switch they set is process-global) and the synthesis census
+# whose arms assert the predictor frame's schedule. Every test is `#[ignore]`d, and
+# one whose input is absent prints why and returns, so this is safe on a machine
+# with no installed tree.
 # `--no-fail-fast` because the census must run even when a check is red.
 #
-# The processor target is its own invocation, one test thread at a time: its checks
-# take the process with `support::solo`, which refuses a second subject rather than
-# serialising it, so libtest's default concurrency would panic before a model was
-# read. The two runs are joined so either failing fails the recipe, and both run.
+# Three invocations, and two of the four targets take the process: `processor_checks`
+# and `lane_decode` both take `support::solo`, which refuses a second subject rather
+# than serialising it, so libtest's default concurrency would panic before a model
+# was read — each runs alone, one test thread at a time. `lane_decode` also sets
+# `MAHBOT_LANES` while its neighbours compile graphs that read the environment, so it
+# keeps a process of its own. The runs are joined so any failing fails the recipe, and
+# all of them run.
 #
 # Deliberately not in `ci` or `ci-workspace`: no target here can be a gate — all
-# three need the installed tree (two also a wgpu adapter), and a product check is a
+# four need the installed tree (three also a wgpu adapter), and a product check is a
 # claim about behaviour, one of them (`a_paste_onset_lands_within_one_detector_hop`)
 # a known-stale expectation the cut policy superseded. A gate that is red by
 # construction teaches the operator to skip the gate. A sync runs this by hand
@@ -1594,6 +1597,8 @@ test-product-checks:
     cargo test --release -p mahbot-inference --features hand-run --no-fail-fast \
         --test product_checks --test multiply_census -- --ignored --nocapture; \
     status=$?; \
+    cargo test --release -p mahbot-inference --features hand-run \
+        --test lane_decode -- --ignored --nocapture --test-threads=1 || status=1; \
     cargo test --release -p mahbot-inference --features hand-run \
         --test processor_checks -- --ignored --nocapture --test-threads=1 || status=1; \
     exit $status

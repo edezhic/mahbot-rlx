@@ -4473,11 +4473,13 @@ fn build_schedule(
             // gives it input 0's slot), so the op is one contiguous copy of the
             // new row to `pos` along `axis`.
             //
-            // `outer == 1` is guaranteed, not assumed: `rewrite_for_backend`
-            // lowers any `KvAppend` whose `[..pos+1]` prefix is non-contiguous
-            // — anything with a dim > 1 before `axis` — back to narrow + concat
-            // on every backend. That is what lets a single `ActCopy` stand in
-            // for a strided kernel.
+            // `rewrite_for_backend` lowers any `KvAppend` whose `[..pos+1]`
+            // prefix is non-contiguous — a dim > 1 before `axis` — back to
+            // narrow + concat on every backend, *unless* its prefix is the whole
+            // cache along `axis` (`kv_append_alias_is_contiguous`): the
+            // fixed-capacity spare-row append of a decode of independent lanes.
+            // So the loop below runs `outer` times, and is a single copy for
+            // every other caller in the tree.
             Op::KvAppend { axis, pos } => {
                 let cache = graph.node(node.inputs[0]);
                 let inner_elems: usize = (*axis + 1..cache.shape.rank())
@@ -4500,11 +4502,19 @@ fn build_schedule(
                     _ => 4,
                 };
                 let inner_bytes = inner_elems * elem_bytes;
-                steps.push(Step::ActCopy {
-                    src_byte: arena.byte_offset(node.inputs[1]),
-                    dst_byte: arena.byte_offset(node.id) + pos * inner_bytes,
-                    bytes: inner_bytes,
-                });
+                let outer: usize = cache.shape.dims()[..*axis]
+                    .iter()
+                    .map(|d| d.unwrap_static())
+                    .product::<usize>()
+                    .max(1);
+                let seq_cap = cache.shape.dim(*axis).unwrap_static();
+                for j in 0..outer {
+                    steps.push(Step::ActCopy {
+                        src_byte: arena.byte_offset(node.inputs[1]) + j * inner_bytes,
+                        dst_byte: arena.byte_offset(node.id) + (pos + j * seq_cap) * inner_bytes,
+                        bytes: inner_bytes,
+                    });
+                }
             }
             Op::Concat { axis } => {
                 let sched_before = steps.len();

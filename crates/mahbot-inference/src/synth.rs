@@ -798,7 +798,7 @@ impl Synthesis {
         // one compiled body.
         let rows = graph
             .runner
-            .read_plane_rows(self.cfg.layers, self.hkv, capacity)?;
+            .read_plane_rows(self.cfg.layers, capacity, self.hkv)?;
         drop(graph);
         let mut compiled = self.compile_body(grown)?;
         compiled.runner.write_plane_rows(self.cfg.layers, &rows)?;

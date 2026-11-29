@@ -28,6 +28,7 @@ pub mod graphs;
 pub mod guard;
 pub mod host;
 mod host_width;
+pub mod lanes;
 pub mod listen;
 pub mod loader;
 pub mod measurements;
@@ -49,10 +50,11 @@ pub mod vad;
 pub mod wake;
 
 /// Give back every process-wide copy of the models this crate keeps: the decode graph a
-/// resident pair holds, the process's mel graphs, the host copies of the weights, the
-/// rotary memo the prompts are built from and the device's shared weight pool — the graphics
-/// backend's and the processor's alike. A long-lived caller that has finished a pass drops
-/// them here; the next call recompiles and re-reads, so it is a cost, not a state change.
+/// resident pair holds, the decode's lane graph and its key/value planes, the process's mel
+/// graphs, the host copies of the weights, the rotary memo the prompts are built from and the
+/// device's shared weight pool — the graphics backend's and the processor's alike. A long-lived
+/// caller that has finished a pass drops them here; the next call recompiles and re-reads, so it
+/// is a cost, not a state change.
 /// Nothing that survives a completed call grows without a bound — the host caches are keyed
 /// by tensor, the pool by scope and the rotary memo's tables capped by rows — so this is how
 /// a process gets *down* from that bound, not what makes it bounded. A rung's own graphs are

@@ -79,23 +79,32 @@ pub fn lower_kv_append(
 
 /// True when the op's `[..pos+1]` output can actually alias the cache buffer.
 ///
-/// The aliasing contract only holds when the prefix is CONTIGUOUS from the
-/// start of the buffer, i.e. when nothing precedes `axis`. With `axis = 1` and
-/// a `[batch, seq_cap, width]` cache and `batch > 1`, the prefix is `batch`
+/// The aliasing contract holds when the prefix is CONTIGUOUS from the start of the
+/// buffer, i.e. when nothing precedes `axis`. With `axis = 1` and a
+/// `[batch, seq_cap, width]` cache and `batch > 1`, the prefix is `batch`
 /// strided slices of `pos+1` rows each — not a contiguous range — so there is
 /// no offset at which the output can alias the cache and still read back
 /// correctly. A row write into the aliased buffer then returns the first
 /// `batch*(pos+1)*width` elements of the cache, which is a different tensor.
 ///
-/// Batch-1 decode (every case in the tree) has `outer == 1` and is fine, which
-/// is why this went unnoticed: the defect needs `batch > 1` to appear at all.
+/// The one exception is a prefix that is the *whole* cache along `axis`: then the
+/// output's shape is the cache's own and aliasing it at offset 0 is exact whatever
+/// precedes the axis. That is the fixed-capacity decode's spare-row append —
+/// `pos + 1 == capacity + 1` — which a decode of independent lanes writes per lane.
+/// Every backend that claims the op writes one row per outer index rather than one
+/// contiguous span, so the shape is expressible wherever the op stays native
+/// (`crates/backends/rlx-wgpu/tests/kv_row_residency.rs` pins it for wgpu).
 pub fn kv_append_alias_is_contiguous(graph: &Graph, node: &rlx_ir::Node) -> bool {
-    let Op::KvAppend { axis, .. } = &node.op else {
+    let Op::KvAppend { axis, pos } = &node.op else {
         return true;
     };
-    graph.node(node.inputs[0]).shape.dims()[..*axis]
-        .iter()
-        .all(|d| d.unwrap_static() == 1)
+    let cache = &graph.node(node.inputs[0]).shape;
+    if let rlx_ir::Dim::Static(extent) = cache.dim(*axis)
+        && extent == pos + 1
+    {
+        return true;
+    }
+    cache.dims()[..*axis].iter().all(|d| d.unwrap_static() == 1)
 }
 
 /// Pass form: replace `Op::KvAppend` with its primitive expansion.

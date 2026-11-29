@@ -51,8 +51,11 @@ fn any_batch() -> bool {
 /// Only when every dim BEFORE the axis is 1. Otherwise the prefix is strided:
 /// `[batch, seq, kv_dim]` at axis 1 with `batch > 1` interleaves the sequences,
 /// so no single offset into the cache describes the output, and
-/// `[batch, heads, seq, dim]` at axis 2 never can. The same line is drawn by
-/// `rlx-compile/tests/kv_append_portability.rs`.
+/// `[batch, heads, seq, dim]` at axis 2 never can. `rlx-compile/tests/kv_append_portability.rs`
+/// draws the same line for the ports. The core lowering's own predicate,
+/// `kv_append_alias_is_contiguous` (`rlx-fusion/src/lower_kv_append.rs`), admits one shape this
+/// declaration gate does not: a cache whose `dims[axis]` is `pos + 1`, where the prefix is the
+/// whole cache and a batch>1 append is still one strided row per outer index.
 pub fn kv_append_can_alias(dims: &[usize], axis: usize) -> bool {
     dims.iter().take(axis).all(|d| *d == 1)
 }

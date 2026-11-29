@@ -60,6 +60,7 @@ pub fn body_graph(
                 row_first: false,
                 head,
                 plane_cache: false,
+                lane_cache: false,
                 packed_feed: false,
                 fuse,
                 fused_gate_up,

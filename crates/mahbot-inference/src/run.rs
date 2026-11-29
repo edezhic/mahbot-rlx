@@ -589,6 +589,9 @@ pub(crate) fn record_run(mode: Mode) {
     // The host-width arm, resolved the same way and for the same reason: a value that is not a
     // boolean stops the run by name, before any work.
     let host_arm = host_arm(label);
+    // The decode-lane arm, resolved the same way: a value that is neither `0` nor `1` stops the
+    // run by name, before any work.
+    let lanes_arm = lanes_arm(label);
     // Which files this run reads, on stderr: stdout carries the one-JSON-line row
     // protocol and gains nothing.
     eprintln!(
@@ -611,7 +614,7 @@ pub(crate) fn record_run(mode: Mode) {
     // any other, and the record is what it does not write. Saying so before the rows run is
     // half of that; the other half is the device a row actually ran on, which decides which
     // record the take writes once the rows are in.
-    let screened = screening_reasons(bounds, tail_arm, host_arm);
+    let screened = screening_reasons(bounds, tail_arm, host_arm, lanes_arm);
     // A forced processor take of a mode that has no processor record is knowable here, so it is
     // said before the rows rather than after them: screening decides whether a record is written,
     // never whether the run measures, and an operator should not learn it hours in.
@@ -843,7 +846,12 @@ pub(crate) fn bound_reasons(timeout: u64, max_rss: u64, swap_growth: u64) -> Vec
 /// `bench::BenchConfig`. The device is not a route switch: a take writes the record of the
 /// device it ran on, which the caller decides once the rows have run — and a mode with no
 /// record for that device says so instead ([`NO_PROCESSOR_RECORD`]).
-fn screening_reasons(bounds: Bounds, tail_arm: bool, host_arm: bool) -> Vec<&'static str> {
+fn screening_reasons(
+    bounds: Bounds,
+    tail_arm: bool,
+    host_arm: bool,
+    lanes_arm: bool,
+) -> Vec<&'static str> {
     let mut reasons = bound_reasons(
         bounds.timeout_secs,
         bounds.max_rss_mib,
@@ -854,6 +862,9 @@ fn screening_reasons(bounds: Bounds, tail_arm: bool, host_arm: bool) -> Vec<&'st
     }
     if host_arm {
         reasons.push("MAHBOT_HOST_F16 selects the host-width A/B arm");
+    }
+    if lanes_arm {
+        reasons.push("MAHBOT_LANES selects the decode-lane A/B arm");
     }
     reasons
 }
@@ -884,6 +895,11 @@ fn tail_arm(label: &str) -> bool {
 /// Whether `MAHBOT_HOST_F16` names the host-width A/B arm.
 fn host_arm(label: &str) -> bool {
     resolved_or_exit(label, crate::host_width::resolved()).1
+}
+
+/// Whether `MAHBOT_LANES` names the decode-lane A/B arm.
+fn lanes_arm(label: &str) -> bool {
+    resolved_or_exit(label, crate::lanes::resolved()).1
 }
 
 /// Say why a run is screened, and that it writes nothing.
@@ -959,14 +975,18 @@ mod tests {
             max_rss_mib: crate::guard::DEFAULT_MAX_RSS_MIB,
             swap_growth_mib: crate::guard::MAX_SWAP_GROWTH_MIB,
         };
-        assert!(screening_reasons(shipped, false, false).is_empty());
+        assert!(screening_reasons(shipped, false, false, false).is_empty());
         assert_eq!(
-            screening_reasons(shipped, true, false),
+            screening_reasons(shipped, true, false, false),
             vec!["MAHBOT_TAIL_GROUP selects the encoder-tail A/B arm"]
         );
         assert_eq!(
-            screening_reasons(shipped, false, true),
+            screening_reasons(shipped, false, true, false),
             vec!["MAHBOT_HOST_F16 selects the host-width A/B arm"]
+        );
+        assert_eq!(
+            screening_reasons(shipped, false, false, true),
+            vec!["MAHBOT_LANES selects the decode-lane A/B arm"]
         );
     }
 

@@ -742,8 +742,18 @@ pub struct BodyStateStage {
     /// `m > 1` rows are a **cost arm**, not a verification pass: the mask is one
     /// key mask broadcast over every query row (see [`plane_rows`]), so the rows
     /// are not causal among themselves and their logits are not the model's
-    /// greedy choices.
+    /// greedy choices. [`BodyStateStage::lane_cache`] is the arrangement in which
+    /// they are independent.
     pub plane_cache: bool,
+    /// The plane cache holds one **independent** cache per row — a decode lane — rather
+    /// than one cache the rows share. Each lane's planes are `[m, prefix + 1, hkv]`, the
+    /// step's row lands in every lane's own spare row at `prefix`, and the mask is
+    /// `[m, prefix + 1]`: one key-padding row per lane, so a lane attends to its own
+    /// written prefix and nothing of its neighbours'. Requires `plane_cache`.
+    ///
+    /// The rows are then genuinely independent decodes, which is what
+    /// [`body_lanes_chain_planes`] builds and what the shared-cache arm above is not.
+    pub lane_cache: bool,
     /// Pack a block's cache input as `[capacity / rows, rows · layers · hkv]`
     /// and publish this block's new rows as one row of the same width. The
     /// memory is still the row-first `[capacity, layers, hkv]`; only the
@@ -816,6 +826,12 @@ impl LayerStage for BodyStateStage {
             self.masked,
             self.row_first
         );
+        assert!(
+            !self.lane_cache || (self.plane_cache && self.masked),
+            "a lane cache is a masked plane cache (plane_cache = {}, masked = {})",
+            self.plane_cache,
+            self.masked
+        );
         let (d, nh, nkv, hd) = (cfg.d, cfg.heads, cfg.kv_heads, cfg.head_dim);
         let hkv = nkv * hd;
         // The group this graph carries, not the whole file: a split body's block
@@ -829,21 +845,36 @@ impl LayerStage for BodyStateStage {
             emit::h(ctx).input("cos", Shape::new(&[m, hd / 2], DType::F32)),
             emit::h(ctx).input("sin", Shape::new(&[m, hd / 2], DType::F32)),
         );
-        let mask = self
-            .masked
-            .then(|| emit::h(ctx).input("mask", Shape::new(&[1, pre + m], DType::F32)));
+        // A lane cache reads one key-padding row per lane — that lane's own written
+        // prefix — so the mask is `[lanes, prefix + 1]` rather than one row broadcast
+        // over every query row.
+        let mask = self.masked.then(|| {
+            let dims: [usize; 2] = if self.lane_cache {
+                [m, pre + 1]
+            } else {
+                [1, pre + m]
+            };
+            emit::h(ctx).input("mask", Shape::new(&dims, DType::F32))
+        });
         // The plane cache's per-layer inputs, already in the attention's row
         // layout: `[prefix + 1, hkv]` for a decode step, whose spare row the
         // in-graph append writes, and `[prefix, hkv]` for a step of more rows,
         // whose candidates join the operand instead (see [`plane_rows`]). Created
         // here so the loop below reads them by layer index.
         let plane_in: Option<Vec<(HirNodeId, HirNodeId)>> = self.plane_cache.then(|| {
-            let rows = plane_rows(pre, m);
+            // A lane cache always keeps the spare row every lane's step is appended to, and one
+            // cache per lane ahead of it; the shared-cache arm keeps the spare row only for a
+            // one-row step (see [`plane_rows`]).
+            let shape = if self.lane_cache {
+                Shape::new(&[m, pre + 1, hkv], DType::F32)
+            } else {
+                Shape::new(&[plane_rows(pre, m), hkv], DType::F32)
+            };
             (0..layers)
                 .map(|gi| {
                     (
-                        emit::h(ctx).input(format!("k{gi}"), Shape::new(&[rows, hkv], DType::F32)),
-                        emit::h(ctx).input(format!("v{gi}"), Shape::new(&[rows, hkv], DType::F32)),
+                        emit::h(ctx).input(format!("k{gi}"), shape.clone()),
+                        emit::h(ctx).input(format!("v{gi}"), shape.clone()),
                     )
                 })
                 .collect()
@@ -952,7 +983,16 @@ impl LayerStage for BodyStateStage {
             let k = emit::h(ctx).rope(k, cos, sin, hd);
             let v = emit::reshape(ctx, v.hir_id(), &kv3);
 
-            let (q4, k4, v4) = if plane_in.is_some() {
+            let (q4, k4, v4) = if self.lane_cache {
+                // One query row per lane over that lane's own cache: the batch axis is
+                // the lane, and the projections reshape straight into the attention's
+                // layout because the cache already carries it.
+                (
+                    emit::reshape(ctx, q, &[m as i64, 1, nh as i64, hd as i64]),
+                    emit::reshape(ctx, k, &[m as i64, 1, nkv as i64, hd as i64]),
+                    emit::reshape(ctx, v, &[m as i64, 1, nkv as i64, hd as i64]),
+                )
+            } else if plane_in.is_some() {
                 // The attention reads `[1, rows, heads, dim]` and the cache is
                 // already in that layout, so there is nothing to permute: the
                 // projections reshape into it directly.
@@ -979,7 +1019,27 @@ impl LayerStage for BodyStateStage {
             });
             let (k_all, v_all) = if let (Some(planes), Some((k_row, v_row))) = (&plane_in, rows) {
                 let (kp, vp) = planes[gi];
-                if m == 1 {
+                if self.lane_cache {
+                    // Every lane's own row lands in that lane's own spare row, in place:
+                    // the operand is then each lane's `[cache; row]` — the concat a
+                    // separate cache per lane would build — with no pass over the cache.
+                    let k = emit::reshape(ctx, k_row, &[m as i64, 1, hkv as i64]);
+                    let v = emit::reshape(ctx, v_row, &[m as i64, 1, hkv as i64]);
+                    let k_app = emit::h(ctx).kv_append(kp, k, 1, pre);
+                    let v_app = emit::h(ctx).kv_append(vp, v, 1, pre);
+                    (
+                        emit::reshape(
+                            ctx,
+                            k_app,
+                            &[m as i64, (pre + 1) as i64, nkv as i64, hd as i64],
+                        ),
+                        emit::reshape(
+                            ctx,
+                            v_app,
+                            &[m as i64, (pre + 1) as i64, nkv as i64, hd as i64],
+                        ),
+                    )
+                } else if m == 1 {
                     // The step's own row lands in the spare row, in-graph: the
                     // operand is then `[cache rows; the new row]`, the operand a
                     // concat would build, with no pass over the cache.
@@ -1018,10 +1078,14 @@ impl LayerStage for BodyStateStage {
             };
             // Causal over `[cache ; window]`: query `i` of the window reaches the
             // whole cache and the window up to itself. A fixed-capacity cache says
-            // the same thing with a mask: the rows past the written ones are 0 —
-            // one mask for every query row, so only a one-row step is causal
-            // among its own rows (see [`BodyStateStage::plane_cache`]).
-            let sh = if plane_in.is_some() {
+            // the same thing with a mask: the rows past the written ones are 0. The
+            // mask is one key row per query row for a lane cache — each lane attends
+            // to its own written prefix — and one key row shared by every query row
+            // otherwise, where only a one-row step is causal among its own rows (see
+            // [`BodyStateStage::plane_cache`]).
+            let sh = if self.lane_cache {
+                Shape::new(&[m, 1, nh, hd], DType::F32)
+            } else if plane_in.is_some() {
                 Shape::new(&[1, m, nh, hd], DType::F32)
             } else {
                 Shape::new(&[1, nh, m, hd], DType::F32)
@@ -1290,6 +1354,7 @@ pub fn body_new_rows_head_chain(
             row_first: false,
             head,
             plane_cache: false,
+            lane_cache: false,
             packed_feed: false,
             fuse,
             fused_gate_up,
@@ -1319,7 +1384,7 @@ pub fn projector_chain(pair: Arc<Pair>, tokens: usize) -> Result<BuiltModel> {
 /// appended in-graph. The synthesis body's and recognition decode's
 /// fixed-capacity loops are the callers.
 pub fn body_capacity_chain_planes(model: Arc<Model>, capacity: usize) -> Result<BuiltModel> {
-    body_planes_graph(model, capacity, 1)
+    body_planes_graph(model, capacity, 1, false)
 }
 
 /// [`body_capacity_chain_planes`] with `rows` query rows in one pass: the decode's
@@ -1342,10 +1407,32 @@ pub fn body_capacity_chain_planes_rows(
     capacity: usize,
     rows: usize,
 ) -> Result<BuiltModel> {
-    body_planes_graph(model, capacity, rows)
+    body_planes_graph(model, capacity, rows, false)
 }
 
-fn body_planes_graph(model: Arc<Model>, capacity: usize, rows: usize) -> Result<BuiltModel> {
+/// [`body_capacity_chain_planes`] with `lanes` **independent** caches in one pass: each
+/// row is one recognition piece's decode, with its own `[lanes, capacity + 1, hkv]` plane
+/// per layer, its own key-padding row and its own written prefix, so one weight read
+/// serves every lane while no lane's answer depends on another's history.
+///
+/// This is the route the recognition row's lanes take. The pieces it carries are independent
+/// readings, so — unlike [`body_capacity_chain_planes_rows`], whose rows share one cache and are
+/// not causal among themselves — every lane's logits are the greedy choice that lane's own
+/// one-row step would have made.
+pub fn body_lanes_chain_planes(
+    model: Arc<Model>,
+    capacity: usize,
+    lanes: usize,
+) -> Result<BuiltModel> {
+    body_planes_graph(model, capacity, lanes, true)
+}
+
+fn body_planes_graph(
+    model: Arc<Model>,
+    capacity: usize,
+    rows: usize,
+    lane_cache: bool,
+) -> Result<BuiltModel> {
     let cfg = model.config().clone();
     let mut weights = LoaderWeights::new(model.clone());
     let (fuse, fused_gate_up) = fuse_layer_projections(&mut weights, cfg.layers)?;
@@ -1361,6 +1448,7 @@ fn body_planes_graph(model: Arc<Model>, capacity: usize, rows: usize) -> Result<
             row_first: true,
             head: true,
             plane_cache: true,
+            lane_cache,
             packed_feed: false,
             fuse,
             fused_gate_up,
@@ -3362,6 +3450,34 @@ impl Runner {
         k_rows: &[f32],
         v_rows: &[f32],
     ) -> Result<Vec<f32>> {
+        self.seed_planes(
+            layers,
+            0,
+            prompt_rows * hkv,
+            prompt_rows,
+            hkv,
+            k_rows,
+            v_rows,
+        )?;
+        self.register_plane_feeds(layers)?;
+        Ok(resident_mask(prompt_rows, capacity))
+    }
+
+    /// [`Self::resident_cache_planes`]'s write, without the feed hook: a prefill's
+    /// `[layers, prompt_rows, hkv]` rows go into the planes at `row`, each plane row `stride`
+    /// values wide. `row = 0, stride = prompt_rows · hkv` is the one-cache plane; a lane's
+    /// slab of a `[lanes, capacity + 1, hkv]` plane is `row = lane, stride = (capacity + 1) ·
+    /// hkv`, so a lane's rows are the one contiguous span that starts at its own row.
+    fn seed_planes(
+        &mut self,
+        layers: usize,
+        row: usize,
+        stride: usize,
+        prompt_rows: usize,
+        hkv: usize,
+        k_rows: &[f32],
+        v_rows: &[f32],
+    ) -> Result<()> {
         let span = prompt_rows * hkv;
         let seed = layers * span;
         if span == 0 || k_rows.len() != v_rows.len() || k_rows.len() < seed {
@@ -3374,75 +3490,127 @@ impl Runner {
         }
         for l in 0..layers {
             let src = l * span;
-            self.write_layer_planes(l, &k_rows[src..src + span], &v_rows[src..src + span])?;
+            self.write_layer_planes(
+                l,
+                row,
+                stride,
+                &k_rows[src..src + span],
+                &v_rows[src..src + span],
+            )?;
         }
-        self.register_plane_feeds(layers)?;
-        Ok(resident_mask(prompt_rows, capacity))
+        Ok(())
     }
 
-    /// The live rows of every `k{l}`/`v{l}` plane, `k0,v0,k1,v1,…`, each plane's rows
-    /// `0..written`. One batched readback whatever the layer count — one device round
-    /// trip. This and [`Self::write_plane_rows`] are the pair a capacity rebuild moves
-    /// the cache with: read out of the old graph, write into the one that replaces it.
+    /// The live rows of the first `layers` `k{l}`/`v{l}` planes, `k0,v0,k1,v1,…`, each plane's
+    /// `rows` rows of `hkv` values from the plane's row 0. One batched readback whatever the
+    /// layer count: one device round trip.
     ///
-    /// No product input reaches a rebuild — the answers the product produces stay inside
-    /// the compiled capacity — so the pair is exercised by `tests/plane_rebuild.rs` and
-    /// the draft-acceptance parity arms, not by a stand row.
-    pub fn read_plane_rows(
+    /// With [`Self::write_plane_rows`] this is the pair a capacity rebuild moves the cache with
+    /// (read out of the old graph, write into the one that replaces it). No product input
+    /// reaches a rebuild — the answers the product produces stay inside the compiled capacity —
+    /// so that pair is exercised by `tests/plane_rebuild.rs` and the draft-acceptance parity
+    /// arms, not by a stand row.
+    pub fn read_plane_rows(&self, layers: usize, rows: usize, hkv: usize) -> Result<Vec<Vec<f32>>> {
+        self.read_plane_span(0..layers, 0, rows * hkv, rows, hkv)
+    }
+
+    /// [`Self::read_plane_rows`] of one lane's slab of a `[lanes, capacity + 1, hkv]` plane:
+    /// lane `lane`'s `rows` rows, each plane row `(capacity + 1) · hkv` values wide. With
+    /// [`Self::write_plane_rows_range`] this is the pair a lane hand-off moves one lane's
+    /// prefix with, which is reached at every batch's tail.
+    pub fn read_lane_rows(
         &self,
-        layers: usize,
+        layers: std::ops::Range<usize>,
+        lane: usize,
+        capacity: usize,
+        rows: usize,
         hkv: usize,
-        written: usize,
     ) -> Result<Vec<Vec<f32>>> {
-        if written == 0 {
+        self.read_plane_span(layers, lane, (capacity + 1) * hkv, rows, hkv)
+    }
+
+    /// The readback both forms are: `rows` rows of `hkv` values at `row` of each plane, each
+    /// plane row `stride` values wide.
+    ///
+    /// The one-cache form states the live span as `stride` and asks its row 0, so the answer is
+    /// the cache itself; a lane states the plane's own row width and asks its own row, and the
+    /// answer — that lane's whole slab — is truncated to the `rows` it holds.
+    fn read_plane_span(
+        &self,
+        layers: std::ops::Range<usize>,
+        row: usize,
+        stride: usize,
+        rows: usize,
+        hkv: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        if rows == 0 {
             bail!("a plane read of no rows has nothing to answer");
         }
-        let names: Vec<String> = (0..layers).flat_map(plane_names).collect();
+        let names: Vec<String> = layers.flat_map(plane_names).collect();
         let requests: Vec<(&str, usize, usize)> = names
             .iter()
-            .map(|name| (name.as_str(), 0, written * hkv))
+            .map(|name| (name.as_str(), row, stride))
             .collect();
         names
             .iter()
             .zip(self.session.read_gpu_handle_rows(&requests))
             .map(|(name, answer)| {
-                answer.ok_or_else(|| {
+                let mut held = answer.ok_or_else(|| {
                     anyhow!(
-                        "the resident {name} plane does not hold the rows 0..{written} asked for"
+                        "the resident {name} plane has no rows {row}..{} to answer with",
+                        row + rows
                     )
-                })
+                })?;
+                // A plane's row is its whole slab; only the live rows of it are the cache.
+                held.truncate(rows * hkv);
+                Ok(held)
             })
             .collect()
     }
 
-    /// Write [`Self::read_plane_rows`]'s rows, in its order and count, into this
-    /// graph's planes and hook each one to its own new-row output. The rows above the
-    /// ones handed in are left as they were — zero in a fresh arena, the previous
-    /// cache's rows in one that has already been written.
-    pub fn write_plane_rows(&mut self, layers: usize, rows: &[Vec<f32>]) -> Result<()> {
-        if rows.len() != 2 * layers {
+    /// Write [`Self::read_plane_rows`]'s rows for `layers`, in its order and count, into this
+    /// graph's planes. The rows above the ones handed in are left as they were — zero in a fresh
+    /// arena, the previous cache's rows in one that has already been written.
+    pub fn write_plane_rows_range(
+        &mut self,
+        layers: std::ops::Range<usize>,
+        rows: &[Vec<f32>],
+    ) -> Result<()> {
+        if rows.len() != 2 * layers.len() {
             bail!(
                 "the resident planes take {} rows, not {}",
-                2 * layers,
+                2 * layers.len(),
                 rows.len()
             );
         }
-        for (l, pair) in rows.chunks_exact(2).enumerate() {
-            self.write_layer_planes(l, &pair[0], &pair[1])?;
+        for (l, pair) in layers.zip(rows.chunks_exact(2)) {
+            // The rows are the plane's first ones, so each write is one span from row 0 and the
+            // data's own length is that span.
+            self.write_layer_planes(l, 0, pair[0].len(), &pair[0], &pair[1])?;
         }
+        Ok(())
+    }
+
+    /// [`Self::write_plane_rows_range`] over every layer, with the planes hooked to their own
+    /// new-row outputs: the pair a capacity rebuild writes with.
+    pub fn write_plane_rows(&mut self, layers: usize, rows: &[Vec<f32>]) -> Result<()> {
+        self.write_plane_rows_range(0..layers, rows)?;
         self.register_plane_feeds(layers)
     }
 
-    /// Write one layer's `k{l}` and `v{l}` rows into their plane slots.
-    fn write_layer_planes(&mut self, l: usize, k: &[f32], v: &[f32]) -> Result<()> {
+    /// Write one layer's `k{l}` and `v{l}` rows into their plane slots: `k`/`v` at row `row`,
+    /// each row `stride` values wide.
+    fn write_layer_planes(
+        &mut self,
+        l: usize,
+        row: usize,
+        stride: usize,
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<()> {
         for (kind, rows) in [("k", k), ("v", v)] {
             let name = plane_name(kind, l);
-            // `row_elems` only scales the row index, which is 0 here: the plane is one
-            // span.
-            if !self
-                .session
-                .write_gpu_handle_rows(&name, 0, rows.len(), rows)
-            {
+            if !self.session.write_gpu_handle_rows(&name, row, stride, rows) {
                 return Err(anyhow!("the resident {name} plane refused its rows"));
             }
         }
@@ -3451,8 +3619,10 @@ impl Runner {
 
     /// Hook each layer's `k{l}`/`v{l}` plane to this graph's own new-row output. The
     /// stage publishes the step's K rows then its V rows after its main output, so
-    /// the feeds are that output order.
-    fn register_plane_feeds(&mut self, layers: usize) -> Result<()> {
+    /// the feeds are that output order. The seed writers call it once their rows are in;
+    /// a caller that writes rows itself ([`Self::write_plane_rows_range`], the lane
+    /// hand-off) calls it after its last write.
+    pub fn register_plane_feeds(&mut self, layers: usize) -> Result<()> {
         let base = 1; // the graph's main output
         for l in 0..layers {
             for (kind, output) in [("k", base + l), ("v", base + layers + l)] {
@@ -3501,6 +3671,63 @@ impl Runner {
             if !self.session.feed_kv_row(j, row + j, row_elems) {
                 return None;
             }
+        }
+        Some(out)
+    }
+
+    /// Seed lane `lane` of a lane graph from a prefill's `[layers, prompt_rows, hkv]` rows —
+    /// [`Self::resident_cache_planes`] one lane at a time, so the call holds one lane's seed
+    /// rather than every lane's.
+    ///
+    /// The plane is `[lanes, capacity + 1, hkv]`, so a seed longer than `capacity + 1` rows
+    /// would run into the neighbouring lane's slab: it is refused here rather than written.
+    pub fn seed_lane_planes(
+        &mut self,
+        layers: usize,
+        capacity: usize,
+        lane: usize,
+        prompt_rows: usize,
+        hkv: usize,
+        k_rows: &[f32],
+        v_rows: &[f32],
+    ) -> Result<()> {
+        if prompt_rows > capacity + 1 {
+            bail!(
+                "a lane's seed of {prompt_rows} rows does not fit the {capacity}-row plane \
+                 it is written to"
+            );
+        }
+        self.seed_planes(
+            layers,
+            lane,
+            (capacity + 1) * hkv,
+            prompt_rows,
+            hkv,
+            k_rows,
+            v_rows,
+        )
+    }
+
+    /// One step of a lane graph: run, read only `read`, and fold each lane's new row into its
+    /// own plane at its own row (`dst_rows`, one per lane, `row_elems` = `hkv`). One device
+    /// submission for every lane's every layer — where [`Self::run_resident_planes_rows`] needs
+    /// one feed per row.
+    pub fn run_resident_lanes(
+        &mut self,
+        inputs: &[(String, Vec<f32>)],
+        dst_rows: &[usize],
+        seq_cap: usize,
+        row_elems: usize,
+        read: &[usize],
+    ) -> Option<Vec<Vec<f32>>> {
+        let out = self.run_read(inputs, read);
+        // One ragged feed is one submission and one wait whatever its lane count.
+        bump(1, 1);
+        if !self
+            .session
+            .feed_kv_batch_major_ragged(0, 1, dst_rows, seq_cap, row_elems)
+        {
+            return None;
         }
         Some(out)
     }

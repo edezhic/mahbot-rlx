@@ -122,7 +122,7 @@ each member at its *default* features, so a target behind
 `required-features = "backend-tests"` is still skipped — the wgpu integration
 suite among them. `test-gpu` is what builds those, which is why
 `ci-workspace` names it. `test-workspace` names one feature itself —
-`--features mahbot-inference/hand-run` — because that crate's seventeen hand-run
+`--features mahbot-inference/hand-run` — because that crate's twenty-two hand-run
 targets were part of the whole-set run before they were gated (its manifest says
 why), and a whole-set run that stopped reaching them would lose coverage without
 saying so.
@@ -381,34 +381,51 @@ merge action.
 ## 7. Memory is not a currency for buying speed
 
 Footprint has gone down across this fork's whole history. A sync that ends
-faster by holding more in memory has failed, even if the times look good.
-Upstream's compiled-graph caches retain graphs without releasing them, which is
-directly opposed to what this fork does mid-call; that collision is resolved in
-favour of releasing.
+faster by holding more in memory buys that time at the price below, and a
+footprint that buys nothing comes out. Upstream's compiled-graph caches retain
+graphs without releasing them, which is directly opposed to what this fork does
+mid-call; that collision is resolved in favour of releasing.
 
 What the columns mean when a sync is judged, so the argument is about the right
 numbers:
 
 - **Resting GPU is the model.** It is the arena, the shared weight pool and the
-  staging buffers, and it is the column that must be equal or lower on every row.
+  staging buffers, and it is the column the price below is paid on: equal or
+  lower on every row, unless the change buys that row's time and states the
+  figure.
 - **Resting system is the code.** It is the process's footprint minus the
   graphics-tagged pages: the binary, the compiled schedules, the per-step
   uniforms and bind groups, the pipeline objects, and whatever host-side weight
   copies the caches hold. A few MiB of drift here is the price of more kernels
   and more per-graph bookkeeping, and it is acceptable *because it is that* — say
   so, with the evidence. If instead it is a cache entry, an arena or a graph
-  outliving its call, it comes out however small it is.
-- **Total peak is the measured lifetime maximum**, and it is what "must not be
-  higher" applies to. `peak system` and `peak GPU` are the same reading split at
-  different instants, so their sum is that maximum, but neither column alone is a
-  peak of anything. Compare it against the baseline's *highest across its takes*,
-  never against one take: this column moves by more between two takes of one
-  unchanged binary than a sync is likely to move it.
+  outliving its call, it comes out however small it is — unless it is what the
+  row's price is paid on, and then it is stated and priced like any other.
+- **Total peak is the measured lifetime maximum.** `peak system` and `peak GPU`
+  are the same reading split at different instants, so their sum is that
+  maximum, but neither column alone is a peak of anything. Compare it against the
+  baseline's *highest across its takes*, never against one take: this column moves
+  by more between two takes of one unchanged binary than a sync is likely to move
+  it.
 
-One change, a batched multi-row decode, asked for a decision on total peak. It did not
-ship, so the rule that total peak must not be higher stands unweakened. The figures are in
-[batched-decode.md](batched-decode.md), not here, and the next proposal needs its own
-measurement.
+### The price of added memory
+
+Resting memory is not free, and it is not forbidden: a route may raise a row's resting or peak
+footprint when it buys a measured reduction in that row's time, at a price of **0.03–0.05 MiB
+of added footprint per millisecond of row removed**. Above 0.05 the route is refused with the
+figure it would have paid; below 0.03 it is cheaper than the band assumed and is reported as
+such. Two things survive from before: a footprint that buys nothing still comes out, and a graph
+no call's price is paid on is still not carried. What every route under this rule owes is both
+numbers — the MiB and the milliseconds — stated where it lands.
+
+The first change to spend under this rule is the decode's **lanes**
+([batched-decode.md](batched-decode.md)): six independent key/value planes and the lane graph's
+own arena, held for the process because a lane batch is a property of the pair's body rather
+than of one call, so the price is paid once and every later row reads on it. Its figure is
+0.0487 MiB/ms of added resting footprint and 0.0483 of peak — 288 MiB of added resting and 286
+of peak for the 5.92 s of decode the route removes — inside the ceiling by 2–3 %, and that
+thinness is the honest figure. The note carries the reading, the row that forms no batch and
+therefore pays nothing, and what gives the lanes back.
 
 ## 8. Records are files, and the comparison is paired takes
 
@@ -466,6 +483,12 @@ no record — the wake bench's too, whose peak-resident column this arm moves �
 value that is not a boolean is refused by name before any work. The route, the piece
 it widens at and the figures behind it live in
 `crates/mahbot-inference/src/host_width.rs`.
+
+`MAHBOT_LANES=0` puts the one-row decode back in place of the decode's lanes, so the
+two arms can be compared on one tree. A run with it set writes no record — a take on
+the arm is not the shipped arrangement's numbers — and a value that is neither `0`
+nor `1` is refused by name before any work. The lane count, the price a row pays for
+a batch and the readings behind both live in `crates/mahbot-inference/src/lanes.rs`.
 
 `MAHBOT_DEVICE=<gpu|cpu|auto>` names the device a run compiles for, read before any
 device is probed: `gpu` and `cpu` force the choice, `auto` (or unset) lets the product

@@ -14,8 +14,9 @@
 use super::super::arena_binds_whole_at_zero;
 use crate::buffer::{
     Arena, ReadbackLayout, ReadbackStaging, TinyReadbackStaging, decode_mapped_readback_f32,
-    decode_tiny_mapped_f32, encode_readback_copies, kv_row_bytes, kv_row_dst, plan_f32_uniform,
-    read_f32_many_pooled, schedule_readback_map, use_tiny_readback, wait_readback_map,
+    decode_tiny_mapped_f32, encode_readback_copies, kv_row_bytes, kv_row_dst, kv_row_outer,
+    plan_f32_uniform, read_f32_many_pooled, schedule_readback_map, use_tiny_readback,
+    wait_readback_map,
 };
 use crate::device::wgpu_device;
 use crate::kernels::{
@@ -5653,28 +5654,37 @@ fn compile_static_with(
             // gives it input 0's slot via `pure_view_offset`), so the whole op
             // is one contiguous copy of the new row to `pos` along `axis`.
             //
-            // `outer == 1` is guaranteed here, not assumed:
-            // `rewrite_for_backend` lowers any `KvAppend` whose `[..pos+1]`
-            // prefix is not contiguous — anything with a dim > 1 before `axis`
-            // — back to narrow + concat on every backend. That is what makes a
-            // single `BufferCopy` sufficient instead of a strided kernel.
+            // A dim before `axis` that is above 1 needs one copy per outer index:
+            // `rewrite_for_backend` lowers such an append back to narrow + concat
+            // unless its prefix is the whole cache along `axis`
+            // (`kv_append_alias_is_contiguous`), which is exactly the fixed-capacity
+            // spare-row append — one lane of a decode of independent lanes. So the
+            // loop below runs `outer` times and is a single copy for the one-cache
+            // decode, which is every other caller in the tree.
             Op::KvAppend { axis, pos } => {
                 let cache = graph.node(node.inputs[0]);
                 // One row of the operand's own shape, in the arena's f32-uniform
                 // lane unit, at the destination `finish_plan`'s placement reads too.
                 let inner_bytes = kv_row_bytes(&cache.shape, *axis);
-                let dst = kv_row_dst(arena.offset(node.id), *pos, inner_bytes);
-                // `finish_plan`'s placement moves the row's producer onto this
-                // destination when nothing else reads it (the body frame's plane
-                // cache). Writing the row where the consumer reads it leaves no
-                // copy to schedule — and a copy is a dispatch plus a read-write
-                // pass over the arena, not a cheaper kind of dispatch.
-                if arena.offset(node.inputs[1]) != dst {
-                    schedule.push(Step::BufferCopy {
-                        src_byte_off: arena.offset(node.inputs[1]) as u64,
-                        dst_byte_off: dst as u64,
-                        bytes: inner_bytes as u32,
-                    });
+                let outer = kv_row_outer(&cache.shape, *axis);
+                let stride = cache.shape.dim(*axis).unwrap_static() * inner_bytes;
+                let base = arena.offset(node.id);
+                let src = arena.offset(node.inputs[1]);
+                for j in 0..outer {
+                    // `finish_plan`'s placement moves the row's producer onto this
+                    // destination when nothing else reads it (the body frame's plane
+                    // cache). Writing the row where the consumer reads it leaves no
+                    // copy to schedule — and a copy is a dispatch plus a read-write
+                    // pass over the arena, not a cheaper kind of dispatch.
+                    let dst = kv_row_dst(base + j * stride, *pos, inner_bytes);
+                    let src_off = src + j * inner_bytes;
+                    if src_off != dst {
+                        schedule.push(Step::BufferCopy {
+                            src_byte_off: src_off as u64,
+                            dst_byte_off: dst as u64,
+                            bytes: inner_bytes as u32,
+                        });
+                    }
                 }
             }
             Op::Concat { axis } => {

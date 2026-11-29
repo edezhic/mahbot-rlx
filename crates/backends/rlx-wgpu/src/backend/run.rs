@@ -73,7 +73,7 @@ use rlx_ir::dynamic::{bind_graph, has_dynamic_dims, infer_bindings_from_f32_inpu
 use rlx_ir::op::{Activation, BinaryOp, CmpOp, MaskKind, ReduceOp};
 use rlx_ir::shape::DimBinding;
 use rlx_ir::{Graph, NodeId, Op};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 
 use super::*;
@@ -328,23 +328,51 @@ impl WgpuExecutable {
     /// reading back as it did before the call — `ExecutableGraph::feed_kv_row`
     /// holds the list of what makes a name unservable.
     pub fn feed_kv_row(&mut self, src_row: usize, dst_row: usize, row_elems: usize) -> bool {
+        self.kv_feed(src_row, 0, &[dst_row], 0, row_elems)
+    }
+
+    /// [`Self::feed_kv_row`] with a row per cache: batch element `b` lands at `dst_rows[b]`
+    /// of its own `[batch, dst_seq_cap, row_elems]` handle, so caches that have advanced by
+    /// different amounts — a decode of independent lanes — stay in step with their own
+    /// history.
+    pub fn feed_kv_batch_major_ragged(
+        &mut self,
+        src_row: usize,
+        src_seq_cap: usize,
+        dst_rows: &[usize],
+        dst_seq_cap: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.kv_feed(src_row, src_seq_cap, dst_rows, dst_seq_cap, row_elems)
+    }
+
+    /// The one feed body: batch element `b`'s row `b · src_seq_cap + src_row` of each
+    /// registered output into row `b · dst_seq_cap + dst_rows[b]` of its handle.
+    /// `dst_seq_cap == 0` is the contiguous case (one cache, `dst_rows[0]` its row).
+    fn kv_feed(
+        &mut self,
+        src_row: usize,
+        src_seq_cap: usize,
+        dst_rows: &[usize],
+        dst_seq_cap: usize,
+        row_elems: usize,
+    ) -> bool {
         let Some(dev) = crate::device::wgpu_device() else {
             return false;
         };
-        if self.kv_row_feeds.is_empty() || row_elems == 0 {
+        if self.kv_row_feeds.is_empty() || row_elems == 0 || dst_rows.is_empty() {
             return false;
         }
         /// One feed's move, both ends resolved and bounded by
         /// [`WgpuExecutable::arena_row_range`] before any byte moves.
         struct Move {
-            name: String,
             src_off: usize,
             dst_off: usize,
             no_op: bool,
         }
         // Vet every registered feed first: reporting failure after some row had
         // already moved would leave some caches current and others not.
-        let mut moves: Vec<Move> = Vec::with_capacity(self.kv_row_feeds.len());
+        let mut moves: Vec<Move> = Vec::with_capacity(self.kv_row_feeds.len() * dst_rows.len());
         for (name, &out_idx) in &self.kv_row_feeds {
             let Some(&out_id) = self.graph.outputs.get(out_idx) else {
                 return false;
@@ -366,18 +394,22 @@ impl WgpuExecutable {
             // or into whatever the arena holds beside the slots — the same rule the
             // reads use, so a row the feed copies is a row they answer. Both ends
             // describe the one row width this call carries.
-            let (Some((src_off, _)), Some((dst_off, _))) = (
-                self.arena_row_range(out_id, src_row, row_elems),
-                self.arena_row_range(in_id, dst_row, row_elems),
-            ) else {
-                return false;
-            };
-            moves.push(Move {
-                name: name.clone(),
-                src_off,
-                dst_off,
-                no_op: in_id == out_id && src_row == dst_row,
-            });
+            for (b, &dst_first) in dst_rows.iter().enumerate() {
+                // Lane `b`'s own rows: the source batch starts every lane's row at
+                // `src_row`, the destination at the row that lane was given.
+                let (src_at, dst_at) = (b * src_seq_cap + src_row, b * dst_seq_cap + dst_first);
+                let (Some((src_off, _)), Some((dst_off, _))) = (
+                    self.arena_row_range(out_id, src_at, row_elems),
+                    self.arena_row_range(in_id, dst_at, row_elems),
+                ) else {
+                    return false;
+                };
+                moves.push(Move {
+                    src_off,
+                    dst_off,
+                    no_op: in_id == out_id && src_at == dst_at,
+                });
+            }
         }
         let bytes = row_elems * std::mem::size_of::<f32>();
         let carry = moves.iter().filter(|m| !m.no_op).count();
@@ -410,9 +442,12 @@ impl WgpuExecutable {
             self.arena
                 .copy_within_device_batch(&dev.device, &dev.queue, staging, &batch);
         }
-        for m in moves {
-            self.gpu_handle_resident.insert(m.name.clone());
-            self.gpu_handles.insert(m.name, Vec::new());
+        // Every registered feed contributed a move above, whatever its lane count, so the feeds
+        // are the names to mark resident: one entry each, not one per lane.
+        for name in self.kv_row_feeds.keys() {
+            let name = name.clone();
+            self.gpu_handle_resident.insert(name.clone());
+            self.gpu_handles.insert(name, Vec::new());
         }
         true
     }

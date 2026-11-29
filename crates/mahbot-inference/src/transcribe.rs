@@ -41,6 +41,7 @@ use anyhow::{Context as _, Result, bail};
 use crate::ced::{Tag, Tagger};
 use crate::graphs;
 use crate::host;
+use crate::lanes;
 use crate::listen;
 use crate::loader::{Pair, Role};
 use crate::report;
@@ -813,6 +814,7 @@ impl Transcriber {
             walk,
             answers,
             rungs,
+            lanes,
         } = read_pieces(
             &self.pair,
             &self.decoder,
@@ -823,10 +825,15 @@ impl Transcriber {
         )?;
         if split {
             let decode_ms: f64 = walk.decode_times.iter().sum();
+            let lanes = match lanes {
+                Batched::At(per_ms) => format!("at {per_ms:.3} MiB/ms"),
+                Batched::Open => format!("none (fewer than {} pieces)", lanes::MIN_LANES),
+                Batched::None(why) => format!("none ({why})"),
+            };
             eprintln!(
                 "phases: tagger+mask {tagger_ms:.1} ms · plan {plan_ms:.1} ms · encoder front \
                  {:.1} ms · prefill {:.1} ms · decode {decode_ms:.1} ms over {} tokens · build \
-                 {:.1} ms · rungs {}",
+                 {:.1} ms · rungs {} · lanes {lanes}",
                 walk.front_ms,
                 walk.prefill_ms,
                 walk.decode_times.len(),
@@ -1006,11 +1013,25 @@ pub(crate) fn read_whole(
 }
 
 /// One call's readings from [`read_pieces`]: the joined walk, each chunk's guarded reading, and
-/// the rung census the phase line prints — empty unless the caller asked for it.
+/// the rung census the phase line prints — empty unless the caller asked for it — with what the
+/// call did about the decode's lanes.
 struct Pieces {
     walk: listen::Walk,
     answers: Vec<Option<String>>,
     rungs: Vec<String>,
+    lanes: Batched,
+}
+
+/// What a call's pieces have done about the decode's lanes ([`crate::lanes`]) — the phase
+/// line's last field. A row that formed no batch says why, so a refusal is never read as the
+/// switch.
+enum Batched {
+    /// A batch ran, at this many MiB of added footprint per millisecond of row removed.
+    At(f64),
+    /// None yet, and a later rung may still form one.
+    Open,
+    /// None, and why: a few words, or the price's own refusal with its figure.
+    None(String),
 }
 
 /// Every chunk of a plan read once, in the plan's own order. The census [`Pieces`] carries,
@@ -1025,6 +1046,14 @@ struct Pieces {
 /// the plan, so the readings are put back in the chunk's own order before they are returned
 /// — a reading attached to its neighbour's region would hold the region times right and the
 /// text wrong.
+///
+/// A row whose lane batches pay the price ([`crate::lanes`]) reads each rung's front end whole
+/// and then decodes its pieces in lanes: the batch's planes are the pair's, so the graph is
+/// built by the first row that pays for it and held until
+/// [`crate::release_process_memory`] gives it back. A row that forms no batch reads exactly as
+/// it did — one group's front end, then its chunks' prompts, prefills and decodes, in order —
+/// and builds nothing extra. So does a row whose lane route will not build or feed on this
+/// adapter: the route is never the reason a call fails.
 fn read_pieces(
     pair: &Arc<Pair>,
     decoder: &Decoder,
@@ -1037,6 +1066,25 @@ fn read_pieces(
     for (index, chunk) in chunks.iter().enumerate() {
         shapes.entry(chunk_frames(*chunk)?).or_default().push(index);
     }
+    // The row's own price, decided before anything is built: the footprint a batch adds against
+    // the time it is predicted to remove. A row that does not pay forms no batch, so it holds
+    // nothing extra and compiles nothing extra.
+    let speech: f64 = chunks.iter().map(|chunk| span_seconds(*chunk)).sum();
+    let price = lanes::price(pair.body.config(), listen::RUNG_CAPACITY, speech);
+    // The A/B arm, resolved once: a value that is neither `0` nor `1` stops the call by name.
+    let arm = lanes::resolved()?.0;
+    // What the pieces have done about the lanes so far: the arm and the price decide whether a
+    // rung may try at all, and a rung that cannot batch says why.
+    let mut batched = if !arm {
+        Batched::None("MAHBOT_LANES=0".to_string())
+    } else if !price.pays() {
+        Batched::None(price.refuse(chunks.len()))
+    } else {
+        Batched::Open
+    };
+    // A lane route that failed is not retried by a later rung: it can only fail the same way,
+    // and a retry that fails at the feed has already paid that rung's whole front end.
+    let mut failed = false;
     let mut readings: Vec<(usize, (listen::Walk, Option<String>))> =
         Vec::with_capacity(chunks.len());
     let mut rungs: Vec<String> = Vec::new();
@@ -1048,45 +1096,39 @@ fn read_pieces(
         let groups: Vec<&[usize]> = indexes.chunks(group).collect();
         let mut clip = listen::Clip::rung(pair, decoder, *frames, &group_sizes(&groups))
             .with_context(|| format!("building the {frames}-frame recognition graphs"))?;
-        for slice in groups {
-            // The chunk's own length bounds what it can say: a walk capped there cannot
-            // spend a minute looping over eighteen seconds of singing, and the loop, if it
-            // happens, is still in the words.
-            let pass: Vec<(Vec<f32>, usize)> = slice
-                .iter()
-                .map(|&index| {
-                    let chunk = chunks[index];
-                    (
-                        chunk_audio(audio, chunk, *frames),
-                        chunk_budget(span_seconds(chunk)),
-                    )
-                })
-                .collect();
-            // A rung's chunks are interleaved through the plan with other rungs' chunks, so
-            // the group is named by its own first chunk rather than by a sample range that
-            // would hold the chunks between them.
-            let first = chunks[slice[0]];
-            let walks = clip.run_group(pass).with_context(|| {
-                format!(
-                    "transcribing a group of {} chunks of the {frames}-frame rung, the first \
-                     at samples {}..{}",
-                    slice.len(),
-                    first.start,
-                    first.end
-                )
-            })?;
-            for (&index, walk) in slice.iter().zip(walks) {
-                // A walk that ran out of its own budget was circling, not reading, so what it
-                // said is not a reading of the chunk either.
-                let seconds = span_seconds(chunks[index]);
-                let guarded = if walk.truncated {
-                    None
-                } else {
-                    guard(&walk.text, seconds)
-                };
-                readings.push((index, (walk, guarded)));
+        // The device is settled by now — the rung's graphs are this call's first compile — so a
+        // lane batch, which is the graphics device's route alone, is asked for here and not
+        // before anything ran: an automatic run that fell back to the processor must not build
+        // one. Settled once: a processor run keeps the reason for every later rung.
+        if matches!(batched, Batched::Open) && !crate::device::on_gpu() {
+            batched = Batched::None("the processor path".to_string());
+        }
+        // A batch is the arm's and the price's to allow — `None` says one of them refused — and
+        // a rung's failure has closed the route for the rest of the call. Such a failure is not
+        // the row's: the one-row decode reads the same pieces, so the call falls back to it
+        // rather than turning the longest job into an error.
+        if !failed && !matches!(batched, Batched::None(_)) && indexes.len() >= lanes::MIN_LANES {
+            match read_in_lanes(&mut clip, pair, &groups, audio, chunks, *frames) {
+                Ok(walks) => {
+                    batched = Batched::At(price.per_ms());
+                    for (&index, walk) in indexes.iter().zip(walks) {
+                        push_reading(&mut readings, index, walk, chunks[index]);
+                    }
+                    drop(clip);
+                    continue;
+                }
+                Err(error) => {
+                    eprintln!("lanes: {error:#} — reading the rung one piece at a time");
+                    failed = true;
+                    // A batch that already ran is the call's outcome; only a route that never
+                    // produced one is reported as the reason.
+                    if !matches!(batched, Batched::At(_)) {
+                        batched = Batched::None("the route failed".to_string());
+                    }
+                }
             }
         }
+        read_groups(&mut clip, &groups, audio, chunks, *frames, &mut readings)?;
         drop(clip);
     }
     readings.sort_unstable_by_key(|&(index, _)| index);
@@ -1097,7 +1139,105 @@ fn read_pieces(
         walk,
         answers,
         rungs,
+        lanes: batched,
     })
+}
+
+/// One rung's pieces through the lanes: the lane graph, then the rung's whole front end, then
+/// the pieces stepping together.
+///
+/// The graph is asked for before any front-end work, because a build that will not run is this
+/// adapter's and not the row's, and the one-row read that follows such a failure must not pay
+/// for a front end the build could have refused first. The lanes need every piece's rows before
+/// any of them decodes, so the front end runs whole here rather than interleaved with each
+/// group's decode.
+fn read_in_lanes(
+    clip: &mut listen::Clip<'_>,
+    pair: &Arc<Pair>,
+    groups: &[&[usize]],
+    audio: &[f32],
+    chunks: &[Span],
+    frames: usize,
+) -> Result<Vec<listen::Walk>> {
+    let shared = listen::shared_lanes(pair, listen::RUNG_CAPACITY)?;
+    let mut pieces = Vec::with_capacity(groups.iter().map(|slice| slice.len()).sum());
+    for slice in groups {
+        let windows: Vec<Vec<f32>> = slice
+            .iter()
+            .map(|&index| chunk_audio(audio, chunks[index], frames))
+            .collect();
+        let (rows, front_ms) = clip.front_pass(windows)?;
+        for (projected, &index) in rows.into_iter().zip(slice.iter()) {
+            let chunk = chunks[index];
+            pieces.push(listen::Piece {
+                projected,
+                budget: chunk_budget(span_seconds(chunk)),
+                front_ms,
+            });
+        }
+    }
+    shared.run(clip, pieces)
+}
+
+/// A rung's `groups` read the one-row way: one group's front end, then its chunks' prompts,
+/// prefills and decodes, in order. This is the path every row that forms no batch takes, and the
+/// one a lane route that cannot run falls back to.
+fn read_groups(
+    clip: &mut listen::Clip<'_>,
+    groups: &[&[usize]],
+    audio: &[f32],
+    chunks: &[Span],
+    frames: usize,
+    readings: &mut Vec<(usize, (listen::Walk, Option<String>))>,
+) -> Result<()> {
+    for slice in groups {
+        // The chunk's own length bounds what it can say: a walk capped there cannot spend a
+        // minute looping over eighteen seconds of singing, and the loop, if it happens, is still
+        // in the words.
+        let pass: Vec<(Vec<f32>, usize)> = slice
+            .iter()
+            .map(|&index| {
+                let chunk = chunks[index];
+                (
+                    chunk_audio(audio, chunk, frames),
+                    chunk_budget(span_seconds(chunk)),
+                )
+            })
+            .collect();
+        // A rung's chunks are interleaved through the plan with other rungs' chunks, so the
+        // group is named by its own first chunk rather than by a sample range that would hold
+        // the chunks between them.
+        let first = chunks[slice[0]];
+        let walks = clip.run_group(pass).with_context(|| {
+            format!(
+                "transcribing a group of {} chunks of the {frames}-frame rung, the first at \
+                 samples {}..{}",
+                slice.len(),
+                first.start,
+                first.end
+            )
+        })?;
+        for (&index, walk) in slice.iter().zip(walks) {
+            push_reading(readings, index, walk, chunks[index]);
+        }
+    }
+    Ok(())
+}
+
+/// One chunk's reading, guarded: a walk that ran out of its own budget was circling, not reading,
+/// so what it said is not a reading of the chunk either.
+fn push_reading(
+    readings: &mut Vec<(usize, (listen::Walk, Option<String>))>,
+    index: usize,
+    walk: listen::Walk,
+    chunk: Span,
+) {
+    let guarded = if walk.truncated {
+        None
+    } else {
+        guard(&walk.text, span_seconds(chunk))
+    };
+    readings.push((index, (walk, guarded)));
 }
 
 /// The tail sizes a rung's `groups` need, in ascending order: one per distinct group length.

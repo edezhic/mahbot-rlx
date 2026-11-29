@@ -19,6 +19,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 
 use crate::graphs::{self, Compiled};
 use crate::host;
+use crate::lanes;
 use crate::loader::{Config, Head, Pair};
 use crate::report;
 use crate::tokenizer::Decoder;
@@ -283,7 +284,7 @@ enum RungFront {
 /// longest piece may generate ([`crate::transcribe::CHUNK_TOKENS_PER_S`] over the 7.5 s a
 /// cut can leave = 76). 187 at the worst, rounded up to the next multiple of eight. A walk
 /// that outgrows it grows its own graph, as any clip does.
-const RUNG_CAPACITY: usize = 192;
+pub const RUNG_CAPACITY: usize = 192;
 
 impl Rung {
     /// One rung of the ladder: its front end and the pair's decode graph. `sizes` are the
@@ -348,12 +349,14 @@ fn shared_decode(pair: &Arc<Pair>) -> Result<Arc<Shared>> {
     Ok(decode)
 }
 
-/// Empty the decode graph that outlives the rungs and the process's mel graphs: what
-/// [`crate::release_process_memory`] asks for. A clip still holding either keeps it alive;
-/// nothing else does. A rung's own graphs are not here to clear — they belong to the clip
-/// that built them and go when it does.
+/// Empty what outlives the rungs: the decode graph, the decode's lane graph and the process's
+/// mel graphs — what [`crate::release_process_memory`] asks for, and with the lane graph its
+/// refusal too, so a route that failed is tried again by the next call. A clip still holding
+/// either graph keeps it alive; nothing else does. A rung's own graphs are not here to clear —
+/// they belong to the clip that built them and go when it does.
 pub(crate) fn clear_graph_caches() {
     *decode_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *lane_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
     let mut mel = mel_graphs().lock().unwrap_or_else(|e| e.into_inner());
     mel.0.clear();
     mel.1.clear();
@@ -928,6 +931,30 @@ impl Walk {
     }
 }
 
+/// One piece's answer from its generated ids and the token that stopped it: whether it ran out
+/// of its budget, its transcript, and the digest values the answer is taken over — the ids, the
+/// stopping token, its EOS flag and the cache rows written. Shared by the one-row decode and a
+/// lane's reading, so the pinned witness is built in one place.
+fn answer(
+    decoder: &Decoder,
+    generated: &[usize],
+    next: usize,
+    budget: usize,
+    written: usize,
+) -> (bool, String, Vec<f32>) {
+    let finished = is_asr_eos(next);
+    let truncated = !finished && generated.len() >= budget;
+    let text = match generated.iter().position(|&id| id == ASR_TEXT) {
+        Some(at) => decoder.decode(&generated[at + 1..]),
+        None => decoder.decode(generated),
+    };
+    let mut values: Vec<f32> = generated.iter().map(|&v| v as f32).collect();
+    values.push(next as f32);
+    values.push(if finished { 1.0 } else { 0.0 });
+    values.push(written as f32);
+    (truncated, text, values)
+}
+
 /// A decode graph more than one chunk runs on, with the lock a walk holds while it uses
 /// it. The graph's device buffers are *this walk's* k/v planes once
 /// `resident_cache_planes` has bound them, so two walks must not interleave into them:
@@ -996,9 +1023,6 @@ pub(crate) struct Clip<'a> {
     capacity: usize,
     /// `false` for a one-shot clip: the front end goes as soon as it has run.
     reuse_front: bool,
-    /// The most tokens one walk may generate: the crate's budget by default, and
-    /// the caller's own when a chunk's length bounds what it can say.
-    max_new: usize,
     /// The build the next `run` reports: the construction price, then any graph a
     /// previous run rebuilt. A caller that sums the walks' figures prices every
     /// compile the clip made, exactly once.
@@ -1078,7 +1102,6 @@ impl<'a> Clip<'a> {
             hkv,
             capacity: RUNG_CAPACITY,
             reuse_front: true,
-            max_new: ASR_MAX_NEW,
             owed_ms,
         })
     }
@@ -1111,7 +1134,6 @@ impl<'a> Clip<'a> {
             hkv,
             capacity,
             reuse_front,
-            max_new: ASR_MAX_NEW,
             owed_ms: build_ms,
         })
     }
@@ -1123,8 +1145,7 @@ impl<'a> Clip<'a> {
     /// transcript — everything up to [`ASR_TEXT`] is stripped.
     pub(crate) fn run(&mut self, mut audio: Vec<f32>) -> Result<Walk> {
         audio.truncate(self.frames * graphs::MEL_HOP);
-        let budget = self.max_new;
-        self.run_group(vec![(audio, budget)])?
+        self.run_group(vec![(audio, ASR_MAX_NEW)])?
             .pop()
             .ok_or_else(|| anyhow!("a one-chunk pass answered no walk"))
     }
@@ -1146,8 +1167,7 @@ impl<'a> Clip<'a> {
         for (rows, budget) in projected.into_iter().zip(budgets) {
             // A chunk's own length bounds what it can say, so a walk capped there cannot
             // spend a minute looping over eighteen seconds of singing.
-            self.max_new = budget.max(1);
-            walks.push(self.walk(rows, front_ms)?);
+            walks.push(self.walk(rows, budget, front_ms)?);
         }
         Ok(walks)
     }
@@ -1156,7 +1176,7 @@ impl<'a> Clip<'a> {
     /// rung whose tail runs one window, and on a one-shot clip, which drops its front end as
     /// soon as it has run — the fused encoder one window per pass. One projection per window
     /// handed in, in the same order.
-    fn front_pass(&mut self, windows: Vec<Vec<f32>>) -> Result<(Vec<Vec<f32>>, f64)> {
+    pub(crate) fn front_pass(&mut self, windows: Vec<Vec<f32>>) -> Result<(Vec<Vec<f32>>, f64)> {
         let frames = self.frames;
         if let Some(Rung {
             front: RungFront::Grouped(group),
@@ -1203,16 +1223,31 @@ impl<'a> Clip<'a> {
         Ok((projected, ms / served))
     }
 
-    /// One chunk's prompt, prefill and decode over its projected token rows.
-    fn walk(&mut self, projected: Vec<f32>, front_ms: f64) -> Result<Walk> {
-        let frames = self.frames;
+    /// One chunk's prompt, prefill and decode over its projected rows, with `budget` tokens it
+    /// may generate.
+    pub(crate) fn walk(
+        &mut self,
+        projected: Vec<f32>,
+        budget: usize,
+        front_ms: f64,
+    ) -> Result<Walk> {
+        let prefill = self.seed(projected)?;
+        self.decode(prefill, budget.max(1), front_ms)
+    }
+
+    /// One chunk's prompt and its prefill: the state its decode starts from. The prompt is the
+    /// tokenizer's real rows with the thirteen audio rows replaced by the encoder's projected
+    /// features, and the prefill reads all of them with logits on the last, so the greedy
+    /// choice for the first generated token is this call's.
+    ///
+    /// Answers the cache rows the prefill wrote and the build milliseconds it owes (the rung's
+    /// own construction on the first call, plus a prefill graph this clip had to compile).
+    fn seed(&mut self, projected: Vec<f32>) -> Result<Prefill> {
         let cfg = self.cfg.clone();
-        let hkv = self.hkv;
         let vocab = match cfg.head {
             Head::Separate { vocab, .. } | Head::Tied { vocab, .. } => vocab,
         };
         let prompt_rows = prompt_len(self.tokens);
-        let mut capacity = self.capacity;
         let mut build_ms = std::mem::take(&mut self.owed_ms);
 
         // The prompt: the tokenizer's real rows, with the thirteen audio rows
@@ -1281,44 +1316,142 @@ impl<'a> Clip<'a> {
                 (p, ms)
             }
         };
-        // The decode is one whole-body graph on a per-layer plane cache: each
-        // layer's `[capacity + 1, hkv]` rows are already in the attention's row
-        // layout, and the step's own row is appended in-graph.
-        // `mask[0..written]` is the history the decode may attend to;
-        // `mask[capacity]` is the one query slot, not a cache row.
-        let mut next = argmax(&p[3][..vocab]) as usize;
-        let mut decode = match &self.decode {
-            Some(decode) => Arc::clone(decode),
-            None => {
-                let t = report::Stopwatch::start();
-                let decode = decode_graph(&self.pair, capacity)?;
-                build_ms += t.ms();
-                Shared::new(decode)
-            }
-        };
-        // This walk owns the graph's planes until its last step. The lock is taken through
-        // its own handle so a grown capacity can replace `decode` below: a graph this call
-        // builds is nobody else's, so it needs no lock of its own.
+        // Output order: `hidden`, the cache rows, then logits. Only the logits are read here;
+        // the cache rows are the decode's seed.
+        let mut outputs = p.into_iter();
+        let _hidden = outputs.next();
+        let k = outputs
+            .next()
+            .ok_or_else(|| anyhow!("the prompt prefill answered no K rows"))?;
+        let v = outputs
+            .next()
+            .ok_or_else(|| anyhow!("the prompt prefill answered no V rows"))?;
+        let logits = outputs
+            .next()
+            .ok_or_else(|| anyhow!("the prompt prefill answered no logits"))?;
+        let logits = logits.get(..vocab).ok_or_else(|| {
+            anyhow!(
+                "the prompt prefill answered {} logits, not the vocabulary's {vocab}",
+                logits.len()
+            )
+        })?;
+        Ok(Prefill {
+            next: argmax(logits) as usize,
+            rows: prompt_rows,
+            k,
+            v,
+            prefill_ms,
+            build_ms,
+        })
+    }
+
+    /// One piece's decode from a prefill's cache: the whole-body one-row graph on a per-layer
+    /// plane cache, each layer's `[capacity + 1, hkv]` rows already in the attention's row
+    /// layout and the step's own row appended in-graph. `mask[0..written]` is the history the
+    /// decode may attend to; `mask[capacity]` is the one query slot, not a cache row.
+    fn decode(&mut self, prefill: Prefill, max_new: usize, front_ms: f64) -> Result<Walk> {
+        let mut build_ms = prefill.build_ms;
+        let decode = self.adopt(&mut build_ms)?;
         let held = Arc::clone(&decode);
         let _walk = held.walk();
-        // The prompt's rows go straight from the prefill's output into the decode's
-        // own arena slots: the device holds the cache from here, and the rows this
-        // walk writes go to it through the row feed, so no host plane is kept.
-        let mut mask = decode.graph().runner.resident_cache_planes(
-            cfg.layers,
-            capacity,
-            prompt_rows,
-            hkv,
-            &p[1],
-            &p[2],
+        // The prompt's rows go straight from the prefill's output into the decode's own arena
+        // slots: the device holds the cache from here, and the rows this walk writes go to it
+        // through the row feed, so no host plane is kept.
+        let mask = decode.graph().runner.resident_cache_planes(
+            self.cfg.layers,
+            self.capacity,
+            prefill.rows,
+            self.hkv,
+            &prefill.k,
+            &prefill.v,
         )?;
-        // `drop` as the synthesis path drops its own seed — `clear` frees the planes
-        // too, so what this buys is the two walks agreeing about one object.
-        drop(p);
-        let mut generated: Vec<usize> = Vec::new();
+        // `drop` as the synthesis path drops its own seed — `clear` frees the planes too, so
+        // what this buys is the two walks agreeing about one object.
+        drop(prefill.k);
+        drop(prefill.v);
+        let start = Start {
+            next: prefill.next,
+            rows: prefill.rows,
+            generated: Vec::new(),
+            decode_times: Vec::new(),
+            prefill_ms: prefill.prefill_ms,
+            build_ms,
+        };
+        self.walk_on(decode, mask, start, max_new, front_ms)
+    }
+
+    /// Continue a lane's reading on the one-row decode: `start` carries the rows the lane's
+    /// cache holds and the token, ids and milliseconds it already spent, and `read` answers its
+    /// `[k, v]` rows for a range of layers, each `[rows · hkv]` long. The rows are moved
+    /// straight into this clip's decode graph, one layer at a time, so the hand-off holds a
+    /// chunk of the cache rather than all of it — and they go in under the walk lock, so no
+    /// other walk binds the planes this one is filling.
+    fn resume<F>(&mut self, start: Start, budget: usize, front_ms: f64, mut read: F) -> Result<Walk>
+    where
+        F: FnMut(std::ops::Range<usize>) -> Result<Vec<Vec<f32>>>,
+    {
+        let rows = start.rows;
+        let mut build_ms = start.build_ms;
+        let decode = self.adopt(&mut build_ms)?;
+        let held = Arc::clone(&decode);
+        let _walk = held.walk();
+        // One layer at a time: a hand-off is a one-off at a batch's tail, so its round trips
+        // are free, while the host footprint it leaves behind is what the record's columns
+        // would carry for the rest of the call.
+        {
+            let mut graph = decode.graph();
+            for l in 0..self.cfg.layers {
+                graph
+                    .runner
+                    .write_plane_rows_range(l..l + 1, &read(l..l + 1)?)?;
+            }
+            graph.runner.register_plane_feeds(self.cfg.layers)?;
+        }
+        let mask = graphs::resident_mask(rows, self.capacity);
+        self.walk_on(decode, mask, Start { build_ms, ..start }, budget, front_ms)
+    }
+
+    /// The decode graph this clip decodes on, with the walk lock the caller takes through the
+    /// returned handle: the graph the clip's rung already holds, or one compiled here for a clip
+    /// of its own.
+    fn adopt(&mut self, build_ms: &mut f64) -> Result<Arc<Shared>> {
+        match &self.decode {
+            Some(decode) => Ok(Arc::clone(decode)),
+            None => {
+                let t = report::Stopwatch::start();
+                let decode = decode_graph(&self.pair, self.capacity)?;
+                *build_ms += t.ms();
+                Ok(Shared::new(decode))
+            }
+        }
+    }
+
+    /// The decode loop and the answer it produces, over a graph whose planes already hold
+    /// `start.rows` rows and whose walk lock the caller holds.
+    fn walk_on(
+        &mut self,
+        mut decode: Arc<Shared>,
+        mut mask: Vec<f32>,
+        start: Start,
+        max_new: usize,
+        front_ms: f64,
+    ) -> Result<Walk> {
+        let frames = self.frames;
+        let cfg = self.cfg.clone();
+        let hkv = self.hkv;
+        let vocab = match cfg.head {
+            Head::Separate { vocab, .. } | Head::Tied { vocab, .. } => vocab,
+        };
+        let Start {
+            mut next,
+            rows: prompt_rows,
+            mut generated,
+            mut decode_times,
+            prefill_ms,
+            mut build_ms,
+        } = start;
+        let mut capacity = self.capacity;
         let mut written = prompt_rows;
-        let mut decode_times: Vec<f64> = Vec::new();
-        let max_new = self.max_new;
         while !is_asr_eos(next) && generated.len() < max_new && written < capacity {
             let t_row = report::Stopwatch::start();
             let mut row = self
@@ -1370,7 +1503,7 @@ impl<'a> Clip<'a> {
                 let rows = decode
                     .graph()
                     .runner
-                    .read_plane_rows(cfg.layers, hkv, written)?;
+                    .read_plane_rows(cfg.layers, written, hkv)?;
                 let cap = capacity + graphs::CACHE_BUCKET;
                 let t = report::Stopwatch::start();
                 let mut grown = decode_graph(&self.pair, cap)?;
@@ -1384,18 +1517,7 @@ impl<'a> Clip<'a> {
                 capacity = cap;
             }
         }
-        let finished = is_asr_eos(next);
-        let truncated = !finished && generated.len() >= max_new;
-        let text = match generated.iter().position(|&id| id == ASR_TEXT) {
-            Some(at) => self.decoder.decode(&generated[at + 1..]),
-            None => self.decoder.decode(&generated),
-        };
-        // The digest covers the answer itself, not just its length: the generated
-        // ids, the next token that stopped the walk, and the EOS flag.
-        let mut values: Vec<f32> = generated.iter().map(|&v| v as f32).collect();
-        values.push(next as f32);
-        values.push(if is_asr_eos(next) { 1.0 } else { 0.0 });
-        values.push(written as f32);
+        let (truncated, text, values) = answer(self.decoder, &generated, next, max_new, written);
         self.capacity = capacity;
         self.decode = Some(decode);
         Ok(Walk {
@@ -1412,6 +1534,457 @@ impl<'a> Clip<'a> {
             prefill_ms,
             decode_times,
         })
+    }
+}
+
+/// A prefill's answer: the greedy choice its logits made, the cache rows it wrote —
+/// `[layers, rows, hkv]` each, its own layout — and what the call spent before the decode.
+struct Prefill {
+    next: usize,
+    rows: usize,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    prefill_ms: f64,
+    build_ms: f64,
+}
+
+/// A decode's state at its next step: the greedy choice that stops it, the rows its cache
+/// already holds, the ids and milliseconds spent before that step, and what the walk was
+/// charged. A lane's piece carries one of these too, which is what makes a hand-off the same
+/// state carried into the one-row graph.
+struct Start {
+    next: usize,
+    rows: usize,
+    generated: Vec<usize>,
+    decode_times: Vec<f64>,
+    prefill_ms: f64,
+    build_ms: f64,
+}
+
+/// One piece of a rung waiting to be decoded: its front end's projection and the tokens it may
+/// generate, with the front-end milliseconds it was charged.
+pub(crate) struct Piece {
+    pub projected: Vec<f32>,
+    pub budget: usize,
+    pub front_ms: f64,
+}
+
+/// One lane's piece in flight: the piece's own bookkeeping and the decode state it carries.
+struct Lane {
+    at: usize,
+    budget: usize,
+    front_ms: f64,
+    start: Start,
+}
+
+impl Lane {
+    /// Whether the piece has said everything it will: an end of text, or its own budget.
+    fn finished(&self) -> bool {
+        is_asr_eos(self.start.next) || self.start.generated.len() >= self.budget
+    }
+}
+
+/// The decode's lanes: [`lanes::LANES`] independent caches in one whole-body graph
+/// ([`graphs::body_lanes_chain_planes`]), so one step's weight read serves every lane.
+///
+/// **Resting, not per call.** A lane batch is a property of the pair's body rather than of one
+/// call, so this graph and its key/value planes are the pair's — built by the first row whose
+/// price pays for them and given back by [`crate::release_process_memory`] — and the price is
+/// paid on that footprint. A row that forms no batch never builds one, so a short call on a
+/// fresh process carries nothing.
+///
+/// A lane whose piece ends gives its slot back to the queue, so a batch keeps its lanes busy
+/// while pieces are left. When the queue empties and fewer than [`lanes::MIN_LANES`] lanes are
+/// still reading, a pass costs more than those pieces read one at a time — so the rest are
+/// handed to the one-row decode with their caches intact ([`Clip::resume`]), which is what
+/// keeps an unbalanced batch from costing a piece more than reading it alone.
+pub(crate) struct Lanes {
+    graph: Compiled,
+    cfg: Config,
+    capacity: usize,
+    hkv: usize,
+    vocab: usize,
+    /// One slot per lane; `None` is a slot no piece is running in.
+    live: Vec<Option<Lane>>,
+    /// `[lanes, capacity + 1]` key padding: lane `j`'s row is 1 over its written prefix and 1
+    /// at the spare row its step is appended to. A finished lane's spare row is 0, so the feed
+    /// that keeps parking its row there stays out of its answer.
+    mask: Vec<f32>,
+    /// Rows written into each lane's cache — that lane's own next position.
+    written: Vec<usize>,
+    /// What the graph cost to build, owed to the first piece that reads on it.
+    build_ms: f64,
+}
+
+impl Lanes {
+    /// The pair's lane graph at `capacity`: built by the first row whose price pays for it and
+    /// held until [`crate::release_process_memory`] gives it back, as [`lane_slot`] describes.
+    pub(crate) fn new(pair: &Arc<Pair>, capacity: usize) -> Result<Self> {
+        let cfg = pair.body.config().clone();
+        let hkv = cfg.kv_heads * cfg.head_dim;
+        let vocab = match cfg.head {
+            Head::Separate { vocab, .. } | Head::Tied { vocab, .. } => vocab,
+        };
+        let t = report::Stopwatch::start();
+        let mut graph = report::compiled("lanes", || {
+            graphs::body_lanes_chain_planes(pair.body.clone(), capacity, lanes::LANES)
+        })?;
+        let build_ms = t.ms();
+        graph.runner.register_plane_feeds(cfg.layers)?;
+        Ok(Self {
+            graph,
+            cfg,
+            capacity,
+            hkv,
+            vocab,
+            live: (0..lanes::LANES).map(|_| None).collect(),
+            mask: vec![0f32; lanes::LANES * (capacity + 1)],
+            written: vec![0; lanes::LANES],
+            build_ms,
+        })
+    }
+
+    /// Decode `pieces` in lanes, answering one reading per piece in the order given.
+    ///
+    /// A failed batch is thrown away whole: none of its readings reaches the transcript, so the
+    /// graph's compile is not owed to a later call and the clip's build charge goes back, which
+    /// leaves the one-row read that replaces it reporting the rung's own construction.
+    pub(crate) fn run(&mut self, clip: &mut Clip<'_>, pieces: Vec<Piece>) -> Result<Vec<Walk>> {
+        // A batch's prefills take the clip's build charge (`seed` takes `owed_ms`), so a batch
+        // that fails hands back what they took.
+        let owed = clip.owed_ms;
+        match self.batch(clip, pieces) {
+            Ok(walks) => {
+                crate::lanes::note_batch();
+                Ok(walks)
+            }
+            Err(error) => {
+                self.build_ms = 0.0;
+                clip.owed_ms += owed;
+                Err(error)
+            }
+        }
+    }
+
+    /// [`Self::run`]'s body. Every piece's slot, cursor and padding row are reset first: the
+    /// graph is the pair's, so a batch that failed part-way must not leave its lanes behind for
+    /// the next call to step.
+    fn batch(&mut self, clip: &mut Clip<'_>, pieces: Vec<Piece>) -> Result<Vec<Walk>> {
+        self.live.iter_mut().for_each(|lane| *lane = None);
+        self.written.fill(0);
+        self.mask.fill(0.0);
+        let mut done: Vec<Option<Walk>> = (0..pieces.len()).map(|_| None).collect();
+        let mut queue = pieces.into_iter().enumerate();
+        for slot in 0..lanes::LANES {
+            match queue.next() {
+                Some((at, piece)) => self.admit(clip, slot, at, piece)?,
+                None => break,
+            }
+        }
+        loop {
+            // Retire and refill first, so a lane that ended — including one whose prefill's own
+            // greedy choice was the end of text, which has nothing to step — hands its reading
+            // back before the batch is measured or stepped again. A refill that ends at once
+            // retires in the same pass.
+            while let Some(slot) =
+                (0..lanes::LANES).find(|slot| self.live[*slot].as_ref().is_some_and(Lane::finished))
+            {
+                let lane = self.live[slot].take().expect("checked above");
+                let at = lane.at;
+                done[at] = Some(self.reading(clip.decoder, clip.frames, lane));
+                // The slot's spare row stops being a visible key: the feed parks a finished
+                // lane's row there every step, and it must stay out of the answer.
+                self.mask[slot * (self.capacity + 1) + self.capacity] = 0.0;
+                if let Some((at, piece)) = queue.next() {
+                    self.admit(clip, slot, at, piece)?;
+                }
+            }
+            // A pass costs `PASS_RATIO` one-row passes whatever it is handed, so it is only
+            // cheaper than reading the live lanes one at a time from `MIN_LANES` up — which is
+            // also the point at which the lanes that are left are handed over.
+            let live = self.live.iter().filter(|lane| lane.is_some()).count();
+            if live < lanes::MIN_LANES || self.full() {
+                break;
+            }
+            self.step(clip, live)?;
+        }
+        // What the batch could not finish: a live lane is handed over with its own rows, and a
+        // piece never admitted is read the sequential way. Both are the one-row decode, so a
+        // batch never costs a piece more than reading it alone.
+        for slot in 0..lanes::LANES {
+            if let Some(lane) = self.live[slot].take() {
+                let at = lane.at;
+                done[at] = Some(self.hand_off(clip, slot, lane)?);
+            }
+        }
+        for (at, piece) in queue {
+            let walk = clip.walk(piece.projected, piece.budget, piece.front_ms)?;
+            done[at] = Some(walk);
+        }
+        done.into_iter()
+            .enumerate()
+            .map(|(at, walk)| walk.ok_or_else(|| anyhow!("piece {at} of a rung was never read")))
+            .collect()
+    }
+
+    /// Start `piece` in `slot`: its prefill, its cache's seed and its own padding row.
+    fn admit(&mut self, clip: &mut Clip<'_>, slot: usize, at: usize, piece: Piece) -> Result<()> {
+        let prefill = clip.seed(piece.projected)?;
+        self.graph.runner.seed_lane_planes(
+            self.cfg.layers,
+            self.capacity,
+            slot,
+            prefill.rows,
+            self.hkv,
+            &prefill.k,
+            &prefill.v,
+        )?;
+        let base = slot * (self.capacity + 1);
+        self.mask[base..base + self.capacity + 1]
+            .copy_from_slice(&graphs::resident_mask(prefill.rows, self.capacity));
+        self.written[slot] = prefill.rows;
+        self.live[slot] = Some(Lane {
+            at,
+            budget: piece.budget.max(1),
+            front_ms: piece.front_ms,
+            start: Start {
+                next: prefill.next,
+                rows: prefill.rows,
+                generated: Vec::new(),
+                decode_times: Vec::new(),
+                prefill_ms: prefill.prefill_ms,
+                build_ms: prefill.build_ms,
+            },
+        });
+        Ok(())
+    }
+
+    /// One lane pass: every live lane's next token in one whole-body step, each over its own
+    /// cache and at its own position, then each lane's new row folded into its own plane. `live`
+    /// is the lanes reading, which the caller counted to admit the pass.
+    fn step(&mut self, clip: &mut Clip<'_>, live: usize) -> Result<()> {
+        let (lanes, d, hd) = (lanes::LANES, self.cfg.d, self.cfg.head_dim);
+        // The clock covers the embeddings and the step, as `Clip::decode`'s does: the two arms
+        // are compared on the same base.
+        let t = report::Stopwatch::start();
+        // Each lane's next token's embedding and its own rotary position: the lanes are at
+        // different places in their own readings, so the tables are per lane. A slot with no
+        // piece feeds a token nothing reads.
+        let picks: Vec<(usize, usize)> = (0..lanes)
+            .map(|slot| {
+                (
+                    0,
+                    self.live[slot]
+                        .as_ref()
+                        .map_or(ASR_EOS, |lane| lane.start.next),
+                )
+            })
+            .collect();
+        let rows = clip
+            .pair
+            .body
+            .table_rows_f32("token_embd.weight", &picks, d)
+            .with_context(|| "reading the lanes' token embeddings")?;
+        let mut x = vec![0f32; lanes * d];
+        for (slot, row) in rows.iter().enumerate() {
+            x[slot * d..(slot + 1) * d].copy_from_slice(row);
+        }
+        let mut cos = vec![0f32; lanes * (hd / 2)];
+        let mut sin = vec![0f32; lanes * (hd / 2)];
+        for slot in 0..lanes {
+            let (c, s) = host::rope_tables_at(self.written[slot], 1, hd, self.cfg.rope_base as f64);
+            for i in 0..hd / 2 {
+                cos[slot * (hd / 2) + i] = c[i] as f32;
+                sin[slot * (hd / 2) + i] = s[i] as f32;
+            }
+        }
+        let inputs = vec![
+            ("x".into(), x),
+            ("cos".into(), cos),
+            ("sin".into(), sin),
+            ("mask".into(), self.mask.clone()),
+        ];
+        let o = self
+            .graph
+            .runner
+            .run_resident_lanes(
+                &inputs,
+                &self.written,
+                self.capacity + 1,
+                self.hkv,
+                &[graphs::plane_step_logits(self.cfg.layers)],
+            )
+            .ok_or_else(|| anyhow!("the lane feeder refused a step"))?;
+        let ms = t.ms();
+        let share = ms / live as f64;
+        let vocab = self.vocab;
+        for slot in 0..lanes {
+            let Some(lane) = self.live[slot].as_mut() else {
+                continue;
+            };
+            let next = argmax(&o[0][slot * vocab..(slot + 1) * vocab]) as usize;
+            lane.start.generated.push(lane.start.next);
+            lane.start.decode_times.push(share);
+            lane.start.next = next;
+        }
+        for slot in 0..lanes {
+            if self.live[slot].is_some() {
+                self.written[slot] += 1;
+                self.mask[slot * (self.capacity + 1) + self.written[slot] - 1] = 1.0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a live lane's cache has reached the compiled capacity, so a step's row would
+    /// have nowhere to go: the batch stops and hands its lanes over.
+    ///
+    /// A backstop, not a route: a rung's prompt is at most `RUNG_CAPACITY`'s 111 rows and a
+    /// piece's budget at most 76 tokens, so a lane stops at 187 of 192 whatever it reads.
+    fn full(&self) -> bool {
+        self.live
+            .iter()
+            .enumerate()
+            .any(|(slot, lane)| lane.is_some() && self.written[slot] >= self.capacity)
+    }
+
+    /// One finished piece's reading: its ids, its transcript, and the digest the answer is
+    /// taken over — the same figures the one-row path would have produced.
+    fn reading(&mut self, decoder: &Decoder, frames: usize, lane: Lane) -> Walk {
+        let start = lane.start;
+        let (truncated, text, values) = answer(
+            decoder,
+            &start.generated,
+            start.next,
+            lane.budget,
+            start.rows + start.generated.len(),
+        );
+        let build_ms = std::mem::take(&mut self.build_ms) + start.build_ms;
+        Walk {
+            frames,
+            prompt_rows: start.rows,
+            capacity: self.capacity,
+            generated: start.generated,
+            next: start.next,
+            truncated,
+            text,
+            values,
+            build_ms,
+            front_ms: lane.front_ms,
+            prefill_ms: start.prefill_ms,
+            decode_times: start.decode_times,
+        }
+    }
+
+    /// Hand a live lane to the one-row decode: its written rows move out of its plane into a
+    /// one-row cache and its reading continues where it stopped.
+    fn hand_off(&mut self, clip: &mut Clip<'_>, slot: usize, lane: Lane) -> Result<Walk> {
+        let written = self.written[slot];
+        let mut start = lane.start;
+        // The resumed cache holds every row the lane wrote, not only its prefill's.
+        start.rows = written;
+        start.build_ms += std::mem::take(&mut self.build_ms);
+        clip.resume(start, lane.budget, lane.front_ms, |layers| {
+            self.graph
+                .runner
+                .read_lane_rows(layers, slot, self.capacity, written, self.hkv)
+        })
+    }
+}
+
+/// The one **lane graph** of a pair, built by the first row whose price pays for it
+/// ([`crate::lanes`]), or the refusal that stands in its place.
+///
+/// A lane batch is a property of the pair's body rather than of one call, so the graph and its
+/// key/value planes outlive the call that built them — that is the resting memory the price is
+/// paid on, `lanes::planes_mib` plus the graph's own arena — and are given back by
+/// [`crate::release_process_memory`]. A row that forms no batch never builds one, so a short
+/// call on a fresh process carries nothing. Held **weakly**, as the pair's decode graph is, so
+/// a graph never keeps a model file mapped after its last user.
+fn lane_slot() -> &'static Mutex<Option<(Weak<Pair>, LaneSlot)>> {
+    static SLOT: OnceLock<Mutex<Option<(Weak<Pair>, LaneSlot)>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// What [`lane_slot`] holds for one pair.
+enum LaneSlot {
+    /// The graph the first paying row built.
+    Built(Arc<SharedLanes>),
+    /// A build that failed while the machine had memory to spare, and why. Remembered for that
+    /// pair so a later row reads the one-row way instead of paying the compile again; a failure
+    /// under the guard's memory floor is not stored, since the next call may find the room.
+    /// [`crate::release_process_memory`] drops it with the graph, so the call that follows tries
+    /// the route again — the recompile that function documents as its cost.
+    Refused(String),
+}
+
+/// [`lane_slot`]'s graph at `capacity`, built by the first row whose price pays for it. A build
+/// that refused is answered from the refusal rather than retried — an adapter that cannot build
+/// the graph fails the same way — and the caller that follows it reads the pieces the one-row
+/// way. A refusal that was the machine's memory at the time is not remembered ([`had_room`]).
+pub(crate) fn shared_lanes(pair: &Arc<Pair>, capacity: usize) -> Result<Arc<SharedLanes>> {
+    let mut guard = lane_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((held, slot)) = guard.as_ref() {
+        // Pointer identity, not the file path, and only while the pair is alive: a second `Pair`
+        // over the same files is a second set of weights, and a dead one's address may be a live
+        // pair's.
+        if held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pair)) {
+            match slot {
+                LaneSlot::Built(lanes) if lanes.capacity() == capacity => {
+                    return Ok(Arc::clone(lanes));
+                }
+                LaneSlot::Refused(why) => bail!("the lane graph could not be built: {why}"),
+                _ => {}
+            }
+        }
+    }
+    let lanes = match Lanes::new(pair, capacity) {
+        Ok(lanes) => Arc::new(SharedLanes {
+            lanes: Mutex::new(lanes),
+        }),
+        Err(error) => {
+            // An adapter that cannot build the graph fails the same way every time, so the
+            // refusal is remembered; one that failed with the machine short of memory is the
+            // moment's, and the next call may succeed.
+            if had_room() {
+                let refusal = LaneSlot::Refused(format!("{error:#}"));
+                *guard = Some((Arc::downgrade(pair), refusal));
+            }
+            return Err(error);
+        }
+    };
+    *guard = Some((Arc::downgrade(pair), LaneSlot::Built(Arc::clone(&lanes))));
+    Ok(lanes)
+}
+
+/// Whether the machine had room when the build that just failed did — a proxy, read after the
+/// fact: the machine's free memory against the guard's own floor, which is the tree's line for
+/// "short of memory" (a run below it is stopped). It cannot see what the failure was, and it is
+/// read after the failed build's allocations are gone, so a build that fails with room to spare
+/// is treated as the adapter's.
+fn had_room() -> bool {
+    crate::guard::free_percent().is_none_or(|percent| percent >= crate::guard::MIN_FREE_PERCENT)
+}
+
+/// The lane graph and the lock a batch holds while it is inside it: one call at a time, as a
+/// rung's decode graph is.
+pub(crate) struct SharedLanes {
+    lanes: Mutex<Lanes>,
+}
+
+impl SharedLanes {
+    /// The capacity the lane graph was compiled at.
+    pub(crate) fn capacity(&self) -> usize {
+        self.lanes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capacity
+    }
+
+    /// Run one rung's pieces through the lanes, answering one reading per piece.
+    pub(crate) fn run(&self, clip: &mut Clip<'_>, pieces: Vec<Piece>) -> Result<Vec<Walk>> {
+        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        lanes.run(clip, pieces)
     }
 }
 

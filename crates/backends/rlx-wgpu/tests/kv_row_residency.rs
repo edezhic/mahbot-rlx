@@ -27,7 +27,7 @@
 //! than the graph quietly computing against a zeroed cache.
 
 use rlx_ir::shape::Dim;
-use rlx_ir::{DType, Graph, GraphExt, Shape};
+use rlx_ir::{DType, Graph, GraphExt, Op, Shape};
 use rlx_wgpu::backend::WgpuExecutable;
 
 const F: DType = DType::F32;
@@ -652,5 +652,60 @@ fn a_resident_write_lands_in_the_rows_the_slot_holds_and_nowhere_else() {
         exe.read_gpu_handle_rows(&[("cache_b", ROWS_B - 1, W)])[0].as_deref(),
         Some(written.as_slice()),
         "the row a resident write landed in did not read back as written"
+    );
+}
+
+/// The six-lane decode's append: a cache `[lanes, capacity + 1, hkv]` with
+/// `Op::KvAppend { axis: 1, pos: capacity }`. `pos + 1 == dim(axis)` there, so the
+/// prefix is the *whole* cache along `axis` — the one shape
+/// `kv_append_alias_is_contiguous` keeps native with `outer = lanes > 1` — and the
+/// lanes are the outer rows.
+///
+/// One copy per outer row is the only correct lowering: a single copy writes lane
+/// 0's row into every lane, and a single contiguous span writes lane 0's rows over
+/// its neighbour's. The output aliases the cache, so both show up in what the run
+/// answers.
+#[test]
+fn a_whole_cache_append_writes_every_outer_rows_own_row() {
+    if skip() {
+        return;
+    }
+    const LANES: usize = 3;
+    const CAP: usize = 4;
+    let mut g = Graph::new("kv_append_whole_cache");
+    let cache_shape = Shape::new(&[LANES, CAP + 1, W], F);
+    let cache = g.input("cache", cache_shape.clone());
+    let row = g.input("row", Shape::new(&[LANES, 1, W], F));
+    let out = g.add_node(
+        Op::KvAppend { axis: 1, pos: CAP },
+        vec![cache, row],
+        cache_shape,
+    );
+    g.set_outputs(vec![out]);
+    let mut exe = WgpuExecutable::compile(g);
+    // The shape must stay native — one row copy per outer index — rather than be
+    // rewritten into narrow+concat, which would answer the same numbers and leave
+    // this lowering unexercised.
+    assert_eq!(
+        exe.test_step_names(),
+        vec!["buffer_copy"; LANES],
+        "the whole-cache append left the native per-outer lowering"
+    );
+
+    let host: Vec<f32> = (0..LANES * (CAP + 1) * W).map(|i| i as f32).collect();
+    let row_in: Vec<f32> = (0..LANES * W).map(|i| 900.0 + i as f32).collect();
+    let got = exe.run(&[("cache", &host), ("row", &row_in)]);
+    assert_eq!(got.len(), 1, "the graph has one output");
+
+    // Row `CAP` of every lane is that lane's own row operand; every other row of
+    // every lane is the cache input's, unchanged.
+    let mut want = host.clone();
+    for lane in 0..LANES {
+        let dst = (lane * (CAP + 1) + CAP) * W;
+        want[dst..dst + W].copy_from_slice(&row_in[lane * W..(lane + 1) * W]);
+    }
+    assert_eq!(
+        got[0], want,
+        "the append did not write one row per outer index"
     );
 }

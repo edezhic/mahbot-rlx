@@ -73,7 +73,7 @@ fn a_rebuilt_cache_carries_the_live_rows_and_nothing_above_them() {
     );
     let rows = from
         .runner
-        .read_plane_rows(cfg.layers, hkv, LIVE)
+        .read_plane_rows(cfg.layers, LIVE, hkv)
         .expect("the rebuild reads every layer's live rows");
     let mut to = build(grown);
     to.runner
@@ -86,7 +86,7 @@ fn a_rebuilt_cache_carries_the_live_rows_and_nothing_above_them() {
     let read = |graph: &graphs::Compiled| {
         graph
             .runner
-            .read_plane_rows(cfg.layers, hkv, LIVE + 1)
+            .read_plane_rows(cfg.layers, LIVE + 1, hkv)
             .expect("every layer's planes are readable")
     };
     let seeded_planes = read(&from);

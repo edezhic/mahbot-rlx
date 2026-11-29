@@ -138,6 +138,22 @@ impl ExecutableGraph for WgpuExecutableWrapper {
     fn feed_kv_row(&mut self, src_row: usize, dst_row: usize, row_elems: usize) -> bool {
         self.inner.feed_kv_row(src_row, dst_row, row_elems)
     }
+    fn feed_kv_batch_major_ragged(
+        &mut self,
+        src_row: usize,
+        src_seq_cap: usize,
+        dst_rows: &[usize],
+        dst_seq_cap: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner.feed_kv_batch_major_ragged(
+            src_row,
+            src_seq_cap,
+            dst_rows,
+            dst_seq_cap,
+            row_elems,
+        )
+    }
     fn read_output_row(&self, out_idx: usize, row: usize, row_inner: usize) -> Option<Vec<f32>> {
         self.inner.read_output_row(out_idx, row, row_inner)
     }
