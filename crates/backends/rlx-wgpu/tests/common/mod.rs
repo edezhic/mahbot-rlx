@@ -1373,6 +1373,16 @@ pub fn conv_transpose2d_pair_error_bound(
     worst
 }
 
+/// Whether the cooperative implicit-GEMM conv route can run here at all: the route's
+/// own self-check verdict, which is false on an adapter with no cooperative-matrix
+/// entry and on one whose probe refuses. The route's switch is a separate term, and
+/// each caller pins it on around the graph it builds. A cell that would read the route
+/// holds only when this is true; on an adapter whose probe refuses, the conv takes the
+/// im2col panel instead.
+pub fn implicit_route_live() -> bool {
+    rlx_wgpu::coop_probe::conv1d_implicit_path_ok()
+}
+
 /// The route counters are process-global, so tests in one binary that bracket
 /// one (`reset` … `run` … `read`) must not run next to each other.
 static ROUTE_TEST_MUTEX: Mutex<()> = Mutex::new(());

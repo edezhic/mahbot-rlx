@@ -251,11 +251,12 @@ fn im2col_min_cout() -> u64 {
 /// GEMM. Default **on**; `RLX_WGPU_CONV_IM2COL=0` restores the plain routing and
 /// the lean arena exactly, which is what keeps a bisect of that flip possible. The
 /// same predicate gates the col-scratch reservation, which is sized from a conv's
-/// *shape* and the implicit route's own two terms (its switch and the adapter's
-/// entry) without reading the graph's schedule (see [`conv_im2col_panel`]): a
-/// graph whose convs qualify for neither reserves nothing, and one whose conv does
-/// pays that reservation even where the route then does not run — a parked weight,
-/// a conv its adapter routes to the host, a sharded arena.
+/// *shape* and the implicit route's own terms (its switch and the kernel's self-check,
+/// which is false on an adapter that cannot build the entry, through
+/// [`conv_implicit_live`]) without reading the graph's schedule (see
+/// [`conv_im2col_panel`]): a graph whose convs qualify for neither reserves nothing,
+/// and one whose conv does pays that reservation even where the route then does not
+/// run — a parked weight, a conv its adapter routes to the host, a sharded arena.
 pub(crate) fn conv_routes_enabled() -> bool {
     rlx_ir::env::flag_or("RLX_WGPU_CONV_IM2COL", true)
 }
@@ -270,6 +271,15 @@ pub(crate) fn conv_implicit_enabled() -> bool {
     rlx_ir::env::flag_or("RLX_WGPU_CONV_IMPLICIT", true)
 }
 
+/// The cooperative implicit-GEMM conv route as this process and adapter will take it: the
+/// route's switch and [`coop_probe`](crate::coop_probe)'s verdict on the kernel, which is
+/// false on an adapter that cannot build it. The lowering's `use_implicit` and the panel
+/// reservation's `implicit_live` both read this one predicate, so a refused kernel and the
+/// panel its refusal names cannot disagree.
+pub(crate) fn conv_implicit_live() -> bool {
+    conv_implicit_enabled() && crate::coop_probe::conv1d_implicit_path_ok()
+}
+
 /// The shortest output extent the implicit route is admitted at.
 ///
 /// The gather is one strided read per k step and column block, so the route's cost
@@ -282,8 +292,12 @@ pub(crate) fn conv_implicit_enabled() -> bool {
 ///
 /// The floor is a fallback-cost switch as well as a win threshold: the panel
 /// reservation subtracts this class without reading the schedule, so a class-shaped
-/// conv the lowering then declines — a parked weight, an arena that does not bind in
-/// one storage binding — has no panel to fall back on and runs the direct kernel.
+/// conv the lowering declines on the route's own terms — the switch, the kernel's
+/// self-check — still books the panel, unless the shape sits under the panel's own
+/// floors ([`conv_im2col_panel`]'s `im2col_min_k` and `im2col_min_cout`), where it has
+/// no panel to book and keeps the direct/tiled route. The terms that refuse the panel
+/// route as well — a parked weight, an arena that does not bind whole, the umbrella
+/// switch — leave it there too.
 const CONV_IMPLICIT_MIN_SPATIAL: u64 = 4_800;
 pub(crate) fn conv_implicit_min_spatial() -> u64 {
     rlx_ir::env::parse_or(
@@ -328,12 +342,16 @@ pub(crate) const CONV_IMPLICIT_ROW_ROWS: u64 = 96;
 /// accumulate over the same k order with the same cooperative multiply, and the stand's
 /// pinned synthesis digests are unchanged.
 ///
-/// A class-shaped conv the lowering declines keeps the direct kernel and is counted
-/// (`conv1d_implicit_declines`, printed by `RLX_WGPU_SCHEDULE`). The terms that can decline
-/// it refuse the panel route as well ([`conv_im2col_scratch_bytes`] names them), so a
-/// declined conv runs the direct kernel it ran before this change too — the class-off arm of
-/// `a_class_shape_with_a_parked_weight_falls_to_the_direct_conv` reads the same steps: no
-/// panel is lost and there is no route it could be slower than.
+/// A class-shaped conv the lowering declines is counted (`conv1d_implicit_declines`,
+/// printed by `RLX_WGPU_SCHEDULE`). The route's own terms — its switch and the
+/// kernel's self-check, which is false on an adapter that cannot build the entry —
+/// refuse the implicit route alone, and [`conv_im2col_scratch_bytes`] reads the same
+/// predicate, so such a conv books the panel its refusal names. The terms that refuse
+/// the panel route as well — a parked weight, an arena that does not bind whole, the
+/// umbrella switch — leave the conv on the direct/tiled route it ran before this
+/// change: the class-off arm of
+/// `a_class_shape_with_a_parked_weight_falls_to_the_direct_conv` reads the same steps,
+/// so no panel is lost and there is no route it could be slower than.
 pub(crate) const CONV_IMPLICIT_MAX_C_OUT: u64 = 384;
 
 /// The widest *input* the class takes. The entry has no structural input bound — it
@@ -362,10 +380,11 @@ pub(crate) const CONV_IMPLICIT_MIN_C_OUT: u64 = 4;
 /// term is [`CONV_IMPLICIT_ROW_ROWS`] rows per workgroup, and the host dispatches one
 /// workgroup per group of them.
 ///
-/// The lowering adds the terms the shape does not settle — the route's switches,
-/// the adapter, the weight's placement, the arena's binding — and
-/// [`conv_im2col_panel`] subtracts this class, so a conv the route takes
-/// reserves no panel and a conv it does not take still gets one.
+/// The lowering adds the terms the shape does not settle — the route's switches, the
+/// kernel's self-check (which is false on an adapter that cannot build the entry), the
+/// weight's placement, the arena's binding — and [`conv_im2col_panel`] subtracts this
+/// class, so a conv the route takes reserves no panel and a conv it declines still gets
+/// one wherever the panel admits the shape.
 pub(crate) struct ConvImplicitShape {
     pub c_in: u64,
     pub c_out: u64,
@@ -537,12 +556,19 @@ impl ConvColPanel {
 /// `None` otherwise, and `None` for a conv the cooperative implicit route takes instead
 /// (`implicit_live`, see [`ConvImplicitShape`]). Mirrors the shape math in the `Op::Conv`
 /// compile arm so scratch sizing and lowering agree on which convs are routed.
+///
+/// `implicit_live` is asked only for a shape the class admits, because asking it runs the
+/// route's self-check the first time — a graph with no class-shaped conv must not build the
+/// kernel. Wherever the route is really decided it is [`conv_implicit_live`], so a conv the
+/// route refuses books the panel its refusal names — provided the shape clears this
+/// function's own floors (`im2col_min_k`, `im2col_min_cout`), under which there is no panel
+/// to book and the conv keeps the direct/tiled route.
 fn conv_im2col_panel(
     op: &Op,
     in_shape: &rlx_ir::Shape,
     w_shape: &rlx_ir::Shape,
     out_shape: &rlx_ir::Shape,
-    implicit_live: bool,
+    implicit_live: impl Fn() -> bool,
 ) -> Option<ConvColPanel> {
     let Op::Conv {
         kernel_size,
@@ -633,7 +659,7 @@ fn conv_im2col_panel(
         n,
         spatial,
     };
-    if implicit_live && implicit_shape.admits() {
+    if implicit_shape.admits() && implicit_live() {
         return None;
     }
     Some(ConvColPanel {
@@ -655,18 +681,18 @@ fn conv_im2col_panel(
 /// the same predicate — so the cut moves no conv's route by itself; the arena-level terms
 /// are the ones the smaller arena can turn on (`ConvColPanel::admitted` states which).
 ///
-/// `implicit_live` is the cooperative implicit route's own switch and adapter
-/// capability ([`conv_implicit_enabled`] and `kernels::conv1d_implicit_supported`):
-/// a conv that class takes never writes a panel, so it reserves none. The two
-/// terms the shapes still do not settle — a weight parked in the weight buffer and
-/// an arena that with its panel does not bind — are not known here, and a conv
-/// refused for one of them keeps the direct/tiled route rather than a panel-less
-/// im2col: `use_im2col` carries both terms, and the count is `im2col_fallbacks`.
+/// `implicit_live` is [`conv_implicit_live`], asked lazily: a conv that class takes
+/// never writes a panel, so it reserves none — and a conv the route's own verdict
+/// refuses reserves the panel its refusal names. The two terms the shapes still do
+/// not settle — a weight parked in the weight buffer and an arena that with its
+/// panel does not bind — are not known here, and a conv refused for one of them
+/// keeps the direct/tiled route rather than a panel-less im2col: `use_im2col`
+/// carries both terms, and the count is `im2col_fallbacks`.
 fn conv_im2col_scratch_bytes(
     graph: &Graph,
     planned_arena_size: usize,
     max_binding: u64,
-    implicit_live: bool,
+    implicit_live: impl Fn() -> bool,
 ) -> usize {
     let mut max_chunk_bytes: u64 = 0;
     for node in graph.nodes() {
@@ -676,7 +702,7 @@ fn conv_im2col_scratch_bytes(
         let in_shape = &graph.node(node.inputs[0]).shape;
         let w_shape = &graph.node(node.inputs[1]).shape;
         let Some(panel) =
-            conv_im2col_panel(&node.op, in_shape, w_shape, &node.shape, implicit_live)
+            conv_im2col_panel(&node.op, in_shape, w_shape, &node.shape, &implicit_live)
         else {
             continue;
         };
@@ -6627,17 +6653,17 @@ mod conv_route_decision_tests {
         let aligned = col_bytes.div_ceil(256) * 256;
         let planned = 1u64 << 20;
         assert_eq!(
-            conv_im2col_scratch_bytes(&band, planned as usize, planned + aligned, false),
+            conv_im2col_scratch_bytes(&band, planned as usize, planned + aligned, || false),
             aligned as usize,
             "a window with room for the panel reserves exactly it, 256-byte aligned"
         );
         assert_eq!(
-            conv_im2col_scratch_bytes(&band, planned as usize, planned + col_bytes - 1, false),
+            conv_im2col_scratch_bytes(&band, planned as usize, planned + col_bytes - 1, || false),
             0,
             "a window one byte short of the panel drops it"
         );
         assert_eq!(
-            conv_im2col_scratch_bytes(&band, planned as usize, u64::MAX, false),
+            conv_im2col_scratch_bytes(&band, planned as usize, u64::MAX, || false),
             aligned as usize,
             "an unlimited window reserves it whatever the plan costs"
         );
@@ -6650,7 +6676,7 @@ mod conv_route_decision_tests {
         let (huge, huge_elems) =
             conv_graph(c_in, im2col_min_cout() as usize, [1, w], [5, 5], [2, 2]);
         assert!(huge_elems.expect("floor-clearing shape") * 4 > CONV_IM2COL_MAX_COL_BYTES);
-        assert_eq!(conv_im2col_scratch_bytes(&huge, 0, u64::MAX, false), 0);
+        assert_eq!(conv_im2col_scratch_bytes(&huge, 0, u64::MAX, || false), 0);
         // …and the fixture graph's ops claim no tail of their own: it is one conv
         // node over an input and a parameter, none of which stages a working area,
         // so the col panel is the whole of its tail.
@@ -6678,8 +6704,8 @@ mod conv_route_decision_tests {
         let elems2 = elems2.expect("a batch-2 conv is admitted by the shape decision");
         assert!(elems1 > 0);
         assert_eq!(elems2, 2 * elems1, "one panel per image");
-        let bytes1 = conv_im2col_scratch_bytes(&one, 0, u64::MAX, false);
-        let bytes2 = conv_im2col_scratch_bytes(&two, 0, u64::MAX, false);
+        let bytes1 = conv_im2col_scratch_bytes(&one, 0, u64::MAX, || false);
+        let bytes2 = conv_im2col_scratch_bytes(&two, 0, u64::MAX, || false);
         assert!(bytes2 > 0, "a batch-2 conv reserves its panels");
         assert_eq!(
             (bytes1 as u64, bytes2 as u64),
@@ -6927,13 +6953,16 @@ mod conv_route_decision_tests {
                 &g.node(node.inputs[0]).shape,
                 &g.node(node.inputs[1]).shape,
                 &node.shape,
-                false,
+                || false,
             )
             .map(|panel| panel.whole_elems()),
             None,
             "1×1 taps are not the im2col route's shape"
         );
-        assert_eq!(conv_im2col_scratch_bytes(&g, 1 << 20, u64::MAX, false), 0);
+        assert_eq!(
+            conv_im2col_scratch_bytes(&g, 1 << 20, u64::MAX, || false),
+            0
+        );
     }
 
     /// A conv the cooperative implicit route takes reserves no panel: its own
@@ -6957,12 +6986,12 @@ mod conv_route_decision_tests {
             "the fixture's panel is the whole extent"
         );
         assert_eq!(
-            conv_im2col_scratch_bytes(&g, 0, u64::MAX, false),
+            conv_im2col_scratch_bytes(&g, 0, u64::MAX, || false),
             16_429_056,
             "with the implicit route off one chunk of the panel is booked"
         );
         assert_eq!(
-            conv_im2col_scratch_bytes(&g, 0, u64::MAX, true),
+            conv_im2col_scratch_bytes(&g, 0, u64::MAX, || true),
             0,
             "and a route that gathers through the taps books none"
         );
@@ -7048,7 +7077,7 @@ mod conv_route_decision_tests {
                         &g.node(node.inputs[0]).shape,
                         &g.node(node.inputs[1]).shape,
                         &node.shape,
-                        false,
+                        || false,
                     )
                 })
                 .map(|panel| panel.whole_bytes())
@@ -7059,12 +7088,12 @@ mod conv_route_decision_tests {
                 "without the class the 192-channel conv's panel is the largest"
             );
             assert_eq!(
-                conv_im2col_scratch_bytes(&g, 0, u64::MAX, false),
+                conv_im2col_scratch_bytes(&g, 0, u64::MAX, || false),
                 chunk,
                 "and what it books is one chunk of it"
             );
             assert_eq!(
-                conv_im2col_scratch_bytes(&g, 0, u64::MAX, true),
+                conv_im2col_scratch_bytes(&g, 0, u64::MAX, || true),
                 0,
                 "and the class takes every conv of the group"
             );
@@ -7124,7 +7153,7 @@ mod conv_route_decision_tests {
             &g.node(node.inputs[0]).shape,
             &g.node(node.inputs[1]).shape,
             &node.shape,
-            false,
+            || false,
         )
         .map(|panel| panel.whole_elems());
         (g, elems)

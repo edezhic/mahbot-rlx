@@ -2047,15 +2047,18 @@ fn compile_static_with(
     // restores the lean arena — the tiled/direct convs need no extra scratch) and
     // only for the convs the cooperative implicit route will not take instead.
     let conv_col_scratch = if crate::backend::conv_routes_enabled() {
-        let implicit_live =
-            conv_implicit_enabled() && crate::kernels::conv1d_implicit_supported(&dev.device);
         // `plan.arena_size` is the activation arena either way — compact when the flags
         // already split, the full plan's when they did not — and the panel lands in the
         // activation window, so the figure is the right one for this gate. A split graph
         // may therefore reserve a panel on a small-bind adapter where the full plan's
         // figure used to refuse it: the panel is appended to the arena it was judged
         // against, and the route it enables is the faster one.
-        conv_im2col_scratch_bytes(&graph, plan.arena_size, max_bind, implicit_live)
+        conv_im2col_scratch_bytes(
+            &graph,
+            plan.arena_size,
+            max_bind,
+            crate::backend::conv_implicit_live,
+        )
     } else {
         0
     };
@@ -2789,9 +2792,10 @@ fn compile_static_with(
     // settle — counted at that decision and reported (see the conv arm and the
     // schedule report).
     let mut im2col_fallbacks: usize = 0;
-    // Convs whose shape qualified for the cooperative implicit-GEMM route but which
-    // the route's switch turned away (`RLX_WGPU_CONV_IMPLICIT=0`). Counted where
-    // that route is decided (see the conv arm and the schedule report).
+    // Convs whose shape qualified for the cooperative implicit-GEMM route but which the
+    // route's own terms turned away — `RLX_WGPU_CONV_IMPLICIT=0`, or a self-check that
+    // refused the kernel on this adapter. Counted where that route is decided (see the
+    // conv arm and the schedule report).
     let mut conv1d_implicit_declines: usize = 0;
     // Many-row attention steps kept on the fused kernel for want of a window over
     // the route's regions — the one term of that route decision the graph's shapes
@@ -8797,7 +8801,9 @@ fn compile_static_with(
                             // reservation subtracts the same one — and what is left
                             // here is what that class does not settle: the route's two
                             // switches, the weight's placement, a whole-arena binding,
-                            // the adapter's cooperative matrices. The class is the class
+                            // the adapter's cooperative matrices and the route's own
+                            // self-check verdict (`conv_implicit_live`, which the
+                            // reservation asks too). The class is the class
                             // of conv the 6-8 block's dilated 1-D stages are (`96 → 96`,
                             // `kw = 7`, `d ∈ {1, 3, 9}`), the 4-6 block's (`192 → 192`
                             // and `384 → 384`) and every shape of that kind: one workgroup
@@ -8822,10 +8828,9 @@ fn compile_static_with(
                             let implicit_class = implicit_shape.admits();
                             let use_implicit = accel
                                 && implicit_class
-                                && conv_implicit_enabled()
                                 && !parked
                                 && whole.is_some()
-                                && conv1d_implicit_kernel(&dev.device).is_some();
+                                && crate::backend::conv_implicit_live();
                             // Every term the class does not settle, the umbrella
                             // switch included, leaves a count rather than a silence.
                             if implicit_class && !use_implicit {
@@ -15669,8 +15674,9 @@ fn compile_static_with(
                  cooperative implicit-GEMM route's class kept the im2col/tiled/direct routing, \
                  for one of the terms the shape does not settle: RLX_WGPU_CONV_IM2COL=0, \
                  RLX_WGPU_CONV_IMPLICIT=0, an adapter without Metal's cooperative matrices, a \
-                 weight parked in the weight buffer, or an arena that does not bind in one \
-                 storage binding (max_storage_buffer_binding_size = {} B).",
+                 failed (or RLX_WGPU_COOP_PROBE_FAIL-forced) self-check, a weight parked in the \
+                 weight buffer, or an arena that does not bind in one storage binding \
+                 (max_storage_buffer_binding_size = {} B).",
                 dev.device.limits().max_storage_buffer_binding_size
             );
         }

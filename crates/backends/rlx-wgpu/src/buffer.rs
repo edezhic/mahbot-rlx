@@ -2039,7 +2039,7 @@ fn in_place_off() -> bool {
 
 /// The activations-only plan a split arena is laid out under: every `Op::Param`
 /// left unassigned for [`Arena::from_compact_plan_split`] to place, with the
-/// elementwise in-place rule (or the plain layout under [`in_place_off`]). A
+/// elementwise in-place rule (or the plain layout under `in_place_off`). A
 /// half-packed graph is planned at its own widths, with the conservative
 /// deferred-host dequant guard: the guarded planner's `Hybrid` allocates the
 /// params this split arena must place itself.

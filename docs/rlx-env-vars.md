@@ -13,7 +13,7 @@ semantics. Curated Public list: `just env-catalog`.
 | Internal | Bench / tooling |
 | Deprecated | Use replace_with |
 
-**Registered names:** 839  
+**Registered names:** 840  
 **Unregistered mentions (migration leftovers):** 107
 
 ## Groups
@@ -40,7 +40,7 @@ semantics. Curated Public list: `just env-catalog`.
 - [tpu](#tpu) — 4
 - [vulkan](#vulkan) — 19
 - [webgl](#webgl) — 2
-- [wgpu](#wgpu) — 135
+- [wgpu](#wgpu) — 136
 - [xdna](#xdna) — 20
 
 ## compile
@@ -868,6 +868,7 @@ semantics. Curated Public list: `just env-catalog`.
 | `RLX_WGPU_COOP_F16_VK_NO_AUTO_WIDE` | Bisect | Bool | Backend(wgpu) | Disable automatic selection of the wide cooperative tile |
 | `RLX_WGPU_COOP_F16_VK_NO_F32ACC` | Bisect | Bool | Backend(wgpu) | Accumulate cooperative f16 matmul in f16 instead of f32 |
 | `RLX_WGPU_COOP_F16_VK_OSC_THRESH` | Bisect | Bool | Backend(wgpu) | Oscillation threshold for cooperative tile selection (default 0.35) |
+| `RLX_WGPU_COOP_PROBE_FAIL` | Bisect | String | Backend(wgpu) | Refuse cooperative-matrix self-checks: all refuses every kernel, a kernel's shader name (or a comma-separated list) just those, so the fallback route a refusal names can be demonstrated |
 | `RLX_WGPU_COOP_PROBE_VERBOSE` | Bisect | Bool | Backend(wgpu) | Print each cooperative-matrix self-check's zero count, max delta and verdict |
 | `RLX_WGPU_DBG_COUNTERS` | Internal | Bool | Backend(wgpu) | Print step/host/uniform/bind-group counters |
 | `RLX_WGPU_DBG_HOST_OP` | Internal | Bool | Backend(wgpu) | Log each op routed to the host fallback |

@@ -47,6 +47,12 @@
 //! statement that the route is *additive* — a graph it takes and a graph it does
 //! not take both keep the answer they had.
 //!
+//! **The verdict.** The route is admitted on its own self-check
+//! (`coop_probe::Conv1dImplicit`), so a refusal has to land where the refusal says
+//! it does: [`a_refused_self_check_lands_on_the_route_the_refusal_names`] forces
+//! the check to answer "untrustworthy" and holds the graph to the im2col panel
+//! route's answer.
+//!
 //! **The gate, not the kernel, decides admission.** The route is admitted only for
 //! the class it wins in (see `ConvImplicitShape` in `backend/mod.rs`), and the parity
 //! cases here sit below the class's own extent floor: the parity cell drives the
@@ -254,17 +260,6 @@ fn out_len(case: &Case) -> usize {
     case.l + 2 * case.pad - case.dilation * (case.kw - 1)
 }
 
-/// Whether this adapter can build the implicit entry at all — the constructor's
-/// own refusal, asked without building the pipeline. Without the path the route is
-/// never admitted and there is nothing to witness, so the test self-skips: an
-/// adapter that is present but cannot run the entry is not a device failure.
-fn conv1d_implicit_available() -> bool {
-    let Some(dev) = rlx_wgpu::device::wgpu_device() else {
-        return false;
-    };
-    rlx_wgpu::kernels::conv1d_implicit_supported(&dev.device)
-}
-
 /// The routing switches every cell in this binary needs: the host/route flips that
 /// would move a conv off the device, the parked-weight arm (a tagged weight offset
 /// is not what either GEMM route addresses), the umbrella conv switch, the
@@ -290,16 +285,16 @@ fn route_switches() {
     common::pin_tuning_cache_off("conv1d-implicit");
 }
 
-/// The two guards every cell here shares: an adapter at all, and one that can
-/// build the route's entry — without the second the class is never admitted by the
-/// adapter term and a cell could hold with the property it pins removed.
+/// The two guards every cell here shares: an adapter at all, and one whose self-check
+/// passes for the route's entry — without the second the class is never admitted, and a
+/// cell could hold with the property it pins removed.
 fn skip_without_the_route() -> bool {
     if rlx_ir::env::skip_unless_device("wgpu", true, rlx_wgpu::is_available()) {
         eprintln!("no wgpu adapter — skipping");
         return true;
     }
-    if !conv1d_implicit_available() {
-        eprintln!("no Metal cooperative-matrix path on this adapter — skipping");
+    if !common::implicit_route_live() {
+        eprintln!("no live Metal cooperative-matrix path for the conv on this adapter — skipping");
         return true;
     }
     false
@@ -530,6 +525,64 @@ fn a_class_shape_with_a_parked_weight_falls_to_the_direct_conv() {
         } else {
             println!("parked weight c = {c}: out {out_len}, steps {steps:?}, declines {declines}");
         }
+    }
+}
+
+/// The route's verdict is its own, and a refusal lands on the route the refusal
+/// names. `RLX_WGPU_COOP_PROBE_FAIL` is the lever that makes the self-check answer
+/// "untrustworthy" — nothing in the tree could force that before, so the fallback
+/// was asserted rather than demonstrated. It names this kernel rather than the
+/// process, so the graph's other cooperative multiplies keep their routes and only
+/// this refusal is under test. With it the conv leaves the implicit route, the
+/// decline count says so, and what runs instead is the im2col panel route: the one
+/// the refusal message names, and the one the panel reservation books only because
+/// it reads the same verdict the lowering does. Same CPU reference, at one row
+/// group and at two.
+#[test]
+fn a_refused_self_check_lands_on_the_route_the_refusal_names() {
+    let _routes = common::route_lock();
+    route_switches();
+    if skip_without_the_route() {
+        return;
+    }
+
+    // Both clear the panel route's own floors (`k_total ≥ 256`, `c_out ≥ 64`), so
+    // the route the refusal names is the one there is to land on.
+    for (c, l, kw, pad, dilation) in [
+        (96usize, 1024usize, 7usize, 6usize, 1usize),
+        (192, 1024, 7, 54, 9),
+    ] {
+        let build =
+            || common::unit_conv_graph("conv1d_implicit_refused", c, c, l, kw, pad, dilation);
+        let xs = common::fill(c * l, 7, 1, 13, 0.1, -0.6);
+        let ws = common::fill(c * c * kw, 5, 3, 11, 0.1, -0.5);
+        let want = common::unit_conv_cpu_reference(build(), &xs, &ws);
+
+        // The guard restores the lever however this cell ends: a panic must not
+        // leave every later compile in this process reading a refused verdict.
+        let refuse = rlx_ir::env::scoped("RLX_WGPU_COOP_PROBE_FAIL", "conv1d_implicit");
+        let mut exe = WgpuExecutable::compile(build());
+        exe.set_param("w", &ws);
+        let steps = exe.test_step_names();
+        let declines = exe.test_conv1d_implicit_declines();
+        let got = exe.run(&[("x", &xs)]).remove(0);
+        drop(refuse);
+
+        assert!(
+            !steps.contains(&"conv1d_implicit"),
+            "c = {c}: a refused kernel must not be dispatched ({steps:?})"
+        );
+        assert!(
+            steps.contains(&"im2col_gpu"),
+            "c = {c}: the refusal names the im2col panel route, so that is what runs \
+             ({steps:?})"
+        );
+        assert_eq!(declines, 1, "c = {c}: the refusal is counted ({steps:?})");
+        let max = common::max_abs_diff(&got, &want);
+        assert!(max < 1e-2, "c = {c}: refused-route max|Δ| {max:e} > 1e-2");
+        println!(
+            "refused self-check c = {c}: max|Δ| {max:e}, declines {declines}, steps {steps:?}"
+        );
     }
 }
 

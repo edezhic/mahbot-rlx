@@ -1022,8 +1022,7 @@ fn conv_route_cost_over_the_decoder_body_shapes() {
     }
     // Every row below is pinned by shape except the implicit class's one, which the
     // adapter decides — so the reading says which adapter it holds for.
-    let implicit_available = rlx_wgpu::device::wgpu_device()
-        .is_some_and(|d| rlx_wgpu::kernels::conv1d_implicit_supported(&d.device));
+    let implicit_available = common::implicit_route_live();
     // `dense-l4000` clears the implicit class's channel bounds and is kept off the route by
     // its extent floor alone, so a run that exports that floor is measuring the lever
     // rather than the shipped routing.
@@ -1338,9 +1337,8 @@ fn conv_route_cost_over_a_batched_map() {
         return;
     }
     // The implicit class's row is the adapter's to decide, so it holds only where the
-    // route's kernel can be built at all.
-    let implicit_available = rlx_wgpu::device::wgpu_device()
-        .is_some_and(|d| rlx_wgpu::kernels::conv1d_implicit_supported(&d.device));
+    // route's kernel can be built and its self-check passes.
+    let implicit_available = common::implicit_route_live();
     if panel_budget_is_a_lever() {
         return;
     }

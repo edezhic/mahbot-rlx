@@ -362,13 +362,12 @@ pub fn pair_of(role: Role) -> Option<Arc<Pair>> {
 }
 
 /// Whether the cooperative implicit-GEMM conv route can run on this adapter at all: the
-/// adapter's cooperative-matrix entry, which [`pair_of`]'s device creation settles. The
-/// route's own switch is a separate term, and each caller pins it on around the graph it
-/// builds. [`pair_of`] has created the device, so this can be asked before the first graph is
-/// built.
+/// route's own self-check verdict, which is false on an adapter with no cooperative-matrix
+/// entry and on one whose probe refuses. The route's own switch is a separate term, and each
+/// caller pins it on around the graph it builds. [`pair_of`] has created the device, so this
+/// can be asked before the first graph is built.
 pub fn implicit_route_is_live() -> bool {
-    rlx_wgpu::device::wgpu_device()
-        .is_some_and(|d| rlx_wgpu::kernels::conv1d_implicit_supported(&d.device))
+    rlx_wgpu::coop_probe::conv1d_implicit_path_ok()
 }
 
 /// One codec group's graph at `frames` — `graphs::sound_graph` at the group's own stage

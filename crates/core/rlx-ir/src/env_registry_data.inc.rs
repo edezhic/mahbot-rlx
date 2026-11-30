@@ -4139,6 +4139,15 @@
         layer: EnvLayer::Backend("wgpu"),
     },
     EnvVarEntry {
+        name: "RLX_WGPU_COOP_PROBE_FAIL",
+        group: "wgpu",
+        summary: "Refuse cooperative-matrix self-checks: all refuses every kernel, a kernel's shader name (or a comma-separated list) just those, so the fallback route a refusal names can be demonstrated",
+        kind: EnvKind::String,
+        stability: EnvStability::Bisect,
+        aliases: &[],
+        layer: EnvLayer::Backend("wgpu"),
+    },
+    EnvVarEntry {
         name: "RLX_WGPU_COOP_PROBE_VERBOSE",
         group: "wgpu",
         summary: "Print each cooperative-matrix self-check's zero count, max delta and verdict",

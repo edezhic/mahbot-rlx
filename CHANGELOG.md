@@ -25,6 +25,21 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Changed
 
+- The cooperative implicit-GEMM convolution is now verified on the device before
+  anything admits it. It is the one cooperative kernel the product reaches whose
+  second operand is a threadgroup tile it gathers itself, so no matmul
+  self-check's answer speaks for it: `coop_probe` gains a `Conv1dImplicit` probe
+  that builds its operands through the conv's own taps and its B tile, and
+  `conv_implicit_live` is the one predicate the lowering and the panel
+  reservation read — so a refused conv books the im2col panel its refusal names
+  instead of falling to the direct kernel. `coop_probe`'s coverage gate records,
+  per cooperative shader, whether it is probed, exempted on another kernel's
+  verdict (checked against that kernel's own load/store forms, not assumed), or
+  unreachable from the product's graphs, and holds that table to `src/kernels/`.
+  `RLX_WGPU_COOP_PROBE_FAIL` refuses a self-check without a device that answers
+  wrong — `all` for every kernel, a shader's name for just that one — which is what
+  makes a refusal's fallback demonstrable rather than asserted.
+
 - The routine test round runs the **product set**, not the whole contour: the
   default members on `mahbot-inference`'s normal dependency closure at the
   features the product builds with, plus `rlx-check` — the graph checker and

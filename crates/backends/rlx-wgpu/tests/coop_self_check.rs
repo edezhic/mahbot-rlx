@@ -37,6 +37,7 @@ fn every_buildable_coop_kernel_passes_its_self_check() {
             CoopKernel::F32Metal,
             CoopKernel::Coop16,
             CoopKernel::F16F32Acc,
+            CoopKernel::Conv1dImplicit,
         ]
     } else {
         &[
@@ -71,8 +72,8 @@ fn every_buildable_coop_kernel_passes_its_self_check() {
         eprintln!("{which:?}: {}", if ok { "PASS" } else { "FAIL" });
         assert!(
             ok,
-            "{which:?} does not compute a·b on this device — it is reachable from \
-             `derive_matmul_compute` on this backend, so shipping it means wrong numbers"
+            "{which:?} does not compute a·b on this device — the product's models reach it \
+             on this backend, so shipping it means wrong numbers"
         );
     }
     eprintln!("checked {checked} coop kernel(s)");
@@ -116,5 +117,46 @@ fn the_probe_can_fail() {
         Some(false),
         "the probe accepted a kernel that computes b·a — it would not have \
          caught the original bug"
+    );
+}
+
+/// The conv's probe reads its second operand out of workgroup memory, which is the
+/// one form no matmul probe's operands take — so it gets the same treatment: the
+/// shipped kernel with that single load's `T` removed must be refused, or the probe
+/// is certifying a load form it does not measure.
+#[test]
+fn the_conv_probe_can_fail() {
+    let Some(d) = dev() else {
+        eprintln!("no wgpu adapter, skipping");
+        return;
+    };
+    if !rlx_wgpu::kernels::conv1d_implicit_supported(&d.device) {
+        eprintln!("no Metal cooperative-matrix path, skipping");
+        return;
+    }
+    // The B tile's load, and only it: `A` is `coopLoadT` from the arena and stays
+    // as shipped, so a refusal here is about the threadgroup load.
+    let shipped = rlx_wgpu::kernels::CONV1D_IMPLICIT_WGSL;
+    let broken = shipped.replace(
+        "coopLoadT<coop_mat8x8<f32, B>>",
+        "coopLoad<coop_mat8x8<f32, B>>",
+    );
+    assert_ne!(
+        broken, shipped,
+        "the shipped kernel no longer loads B through `coopLoadT`; update this test"
+    );
+    let ok = rlx_wgpu::coop_probe::probe_source(
+        &d.device,
+        &d.queue,
+        CoopKernel::Conv1dImplicit,
+        &broken,
+        "conv1d_implicit",
+    );
+    eprintln!("transposed-B-tile conv probe result: {ok:?}");
+    assert_eq!(
+        ok,
+        Some(false),
+        "the conv probe accepted a kernel whose B tile is read untransposed — it \
+         would certify the operand order without measuring it"
     );
 }
