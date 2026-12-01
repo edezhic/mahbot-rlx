@@ -68,12 +68,13 @@ use rlx_ir::{DType, Graph, Op, Shape};
 use rlx_runtime::{Device, Session};
 use rlx_wgpu::backend::PassMarks;
 use rlx_wgpu::buffer::Arena;
+use rlx_wgpu::device::WgpuDevice;
 use rlx_wgpu::gguf_gpu::{
-    DequantMatmulPath, DequantMatmulRoutes, DequantSlab, GEMV_WIDE_COLS_PER_WG, GEMV_WIDE_ILP,
-    GemvOneRowShape, coop_tail_dispatches, dequant_gguf_scratch_bytes, gemv_ilp_cols_per_wg,
-    gemv_ilp_serves_chunk, gemv_one_row_shape, gemv_subgroup_width, gemv_wide_cols_per_wg,
-    reset_coop_tail_dispatches, reset_gemv_one_row_shape, reset_route_counts, route_counts,
-    run_dequant_matmul_gguf_gpu, select_path,
+    DequantMatmulPath, DequantMatmulRoutes, DequantSlab, GEMV_WIDE_ILP, GemvOneRowShape,
+    coop_tail_dispatches, dequant_gguf_scratch_bytes, gemv_ilp_cols_per_wg, gemv_ilp_serves_chunk,
+    gemv_one_row_shape, gemv_subgroup_width, gemv_wide_cols_per_wg, reset_coop_tail_dispatches,
+    reset_gemv_one_row_shape, reset_route_counts, route_counts, run_dequant_matmul_gguf_gpu,
+    select_path,
 };
 use rlx_wgpu::{device_submit_count, device_wait_count, reset_device_counts, wgpu_device};
 
@@ -122,22 +123,24 @@ fn q8_0_one_row(m: usize, k: usize) -> bool {
 }
 /// The one-row arm's dispatch geometry, and the columns one workgroup of it
 /// covers: the tiled arm's two columns on 32 threads, or one of the subgroup
-/// arm's entries — `GEMV_WIDE_COLS_PER_WG` columns on 128, times `GEMV_WIDE_ILP`
-/// for the pair, the same at every subgroup width. The subgroup arm is the
+/// arm's entries — `gemv_wide_cols_per_wg`'s figure for the probed width on
+/// 128, times `GEMV_WIDE_ILP` for the pair. The subgroup arm is the
 /// default, so the cells below pin the *chunking rule* against whichever arm ran
 /// rather than assuming one.
-fn one_row_geometry(shape: &GemvOneRowShape) -> usize {
+fn one_row_geometry(dev: &WgpuDevice, shape: &GemvOneRowShape) -> usize {
     let cols = shape.cols_per_workgroup;
     if subgroup_arm(shape) {
         assert_eq!(shape.threads_per_workgroup, 128, "{shape:?}");
+        let cols_per_wg = gemv_wide_cols_per_wg(&dev.device)
+            .expect("the subgroup arm ran, so the probe read a width");
         let want_cols = if shape.arm == 1 {
-            GEMV_WIDE_COLS_PER_WG * GEMV_WIDE_ILP
+            cols_per_wg * GEMV_WIDE_ILP
         } else {
-            GEMV_WIDE_COLS_PER_WG
+            cols_per_wg
         };
         assert_eq!(
             cols, want_cols,
-            "the subgroup arm covers GEMV_WIDE_COLS_PER_WG columns per workgroup, \
+            "the subgroup arm covers the probed width's columns per workgroup, \
              GEMV_WIDE_ILP times that on the pair: {shape:?}"
         );
     } else {
@@ -1119,7 +1122,7 @@ fn gguf_matmul_routes_are_reported_and_weight_windows_are_chunked() {
     // (H=1024 and I=6144 columns) and at the contraction lengths those
     // projections have, in the 2-D `[1, k]` form and the 3-D `[1, 1, k]`
     // single-token form those calls take. What is recorded is the arrangement
-    // actually used — by default the subgroup arm: `GEMV_WIDE_COLS_PER_WG` output
+    // actually used — by default the subgroup arm: the probed width's output
     // columns per 128-invocation workgroup, each reduced by one whole subgroup,
     // the columns an id does not reach taken in further steps — so `workgroups` is
     // `ceil(n / cols_per_workgroup)` and `workgroups x cols_per_workgroup` is a
@@ -1171,12 +1174,11 @@ fn gguf_matmul_routes_are_reported_and_weight_windows_are_chunked() {
                     "{scheme:?} m=1 k={k} n={n} batch={batch:?}: {counts:?}"
                 );
                 if subgroup_arm(&shape) {
-                    // The subgroup arm's own constants, pinned here: `dequant_gemv_wide`
-                    // runs `GEMV_WIDE_THREADS` threads and covers `GEMV_WIDE_COLS_PER_WG`
-                    // output columns per workgroup — each reduced by one whole subgroup,
-                    // the same at every subgroup width — and the dispatch is `ceil(n /
-                    // that)` for the one-column entry and `n / (that * GEMV_WIDE_ILP)`
-                    // for the pair.
+                    // The subgroup arm's own geometry, pinned here: `dequant_gemv_wide`
+                    // runs `GEMV_WIDE_THREADS` threads and covers the probed width's
+                    // output columns per workgroup, and the dispatch is
+                    // `ceil(n / that)` for the one-column entry and
+                    // `n / (that * GEMV_WIDE_ILP)` for the pair.
                     assert_eq!(
                         shape.threads_per_workgroup, 128,
                         "{scheme:?} k={k} n={n} batch={batch:?}: the wide arm runs \
@@ -1266,11 +1268,13 @@ fn gguf_matmul_routes_are_reported_and_weight_windows_are_chunked() {
             (1024, 6144, 200),
             // Wider than the model widths (1024…6144 columns), where the arm
             // must not get worse than the shape it replaced, with a shorter run
-            // so the cell stays cheap. A workgroup covers at most four output
-            // columns, so one dispatch reaches 65535 * 4 = 262140 columns before
-            // the dispatch-dimension cap and none of these figures crosses it —
-            // the extra chunk the cap forces above that width is pinned by the
-            // 262142-column cell below.
+            // so the cell stays cheap. A workgroup covers at least four output
+            // columns — `gemv_wide_cols_per_wg`'s floor, and more on a device
+            // whose subgroup is narrower than 32 — so one dispatch reaches at
+            // least 65535 * 4 = 262140 columns before the dispatch-dimension cap,
+            // and none of these figures crosses it: the extra chunk the cap forces
+            // above that width is pinned by the cell below, which sizes its `n`
+            // from the device's own figure.
             (1024, 16384, 40),
             (1024, 32768, 40),
             (1024, 65536, 40),
@@ -1557,7 +1561,8 @@ fn gguf_matmul_routes_are_reported_and_weight_windows_are_chunked() {
                 // down to one row (which would compute a group of eight rows' worth
                 // of arithmetic for a single step).
                 let shape = gemv_one_row_shape().expect("a single-row dispatch records its shape");
-                let cols = one_row_geometry(&shape);
+                let dev = wgpu_device().expect("wgpu device: the run above used one");
+                let cols = one_row_geometry(dev, &shape);
                 assert_eq!(
                     shape.workgroups as usize,
                     n.div_ceil(cols),
@@ -1576,7 +1581,6 @@ fn gguf_matmul_routes_are_reported_and_weight_windows_are_chunked() {
                 // pays the run's readback too, which is as many as the slab leg's
                 // pair, so the counts meet and the census is what tells the two
                 // arrangements apart there.
-                let dev = wgpu_device().expect("wgpu device: the run above used one");
                 // The public reporting hook answers for this scheme's one row as it
                 // does for a K-quant's — the arm's chunking rule, not `None`. Printed
                 // rather than barred: the count is the rule's own figure, which the
@@ -1673,7 +1677,10 @@ fn gguf_matmul_routes_are_reported_and_weight_windows_are_chunked() {
             (1, 0),
             "a 1 MiB window must still take the one-row arm: {counts:?}"
         );
-        let cols = one_row_geometry(&shape);
+        let cols = one_row_geometry(
+            wgpu_device().expect("wgpu device: the run above used one"),
+            &shape,
+        );
         assert!(
             shape.workgroups as usize > 0 && (shape.workgroups as usize) < n.div_ceil(cols),
             "the window must have been split into more than one chunk: {shape:?}"
@@ -1690,26 +1697,30 @@ fn gguf_matmul_routes_are_reported_and_weight_windows_are_chunked() {
     }
 
     // The same arm when the output is wider than one dispatch dimension's cap:
-    // a workgroup serves this arm's own output columns — `GEMV_WIDE_COLS_PER_WG`
-    // (four) on the subgroup arm's one-column entrance and `GEMV_WIDE_ILP` times
+    // a workgroup serves this arm's own output columns — the probed width's figure
+    // on the subgroup arm's one-column entrance and `GEMV_WIDE_ILP` times
     // that on its pair entry — and 65535 is the WebGPU floor for a dimension
     // (`max_compute_workgroups_per_dimension`), so one dispatch covers at most
     // `65535 * its own cols_per_workgroup` columns and a wider output has to be
     // another chunk of the same arm. Reaching the cap in one dispatch is a wgpu
     // validation error rather than a slow path — this cell is what keeps that from
-    // coming back. The weight window is far under the binding limit, so the split is
-    // the cap's and nothing else's, and the chunk boundary is a fresh stride through
-    // the packed rows, which the CPU parity pins.
+    // coming back. The chunk boundary is a fresh stride through the packed rows,
+    // which the CPU parity pins; which of the two bounds cut it — the cap or the
+    // weight window — depends on the width this adapter probed, and both are the
+    // same chunking rule's.
     {
         // One cap width plus a two-column remainder: over the cap on either arm (the
-        // tiled arm covers 131 070; the subgroup arm's one-column entry covers
-        // GEMV_WIDE_COLS_PER_WG columns a workgroup, so 65535 times that, and its
+        // tiled arm covers 131 070; the subgroup arm's one-column entry covers its
+        // probed width's columns a workgroup, so 65535 times that, and its
         // pair entry GEMV_WIDE_ILP times it again), and the chunking rule's cap is
         // written against the narrower one-column entry, so `65_535 *
-        // GEMV_WIDE_COLS_PER_WG` is the figure and two columns past it is over it.
+        // cols_per_workgroup` is the figure and two columns past it is over it.
         // The split is exercised whichever entry runs. The cut itself comes from
         // the library, so a change to it moves this expectation with it.
-        let (k, n) = (256usize, 65_535 * GEMV_WIDE_COLS_PER_WG as usize + 2);
+        let dev = wgpu_device().expect("wgpu device: the run above used one");
+        let cols_per_wg =
+            gemv_wide_cols_per_wg(&dev.device).expect("the subgroup arm: the arm this cell drives");
+        let (k, n) = (256usize, 65_535 * cols_per_wg as usize + 2);
         let (g, packed, x) = case(QuantScheme::GgufQ4K, rlx_gguf::GgmlType::Q4K, 1, k, n);
         reset_route_counts();
         reset_gemv_one_row_shape();
@@ -1723,13 +1734,7 @@ fn gguf_matmul_routes_are_reported_and_weight_windows_are_chunked() {
             "an output over the dispatch cap must still take the one-row arm: {counts:?}"
         );
         let scheme = rlx_wgpu::gguf_host::gguf_scheme_id(QuantScheme::GgufQ4K);
-        let cut = rlx_wgpu::gguf_gpu::gemv_one_row_chunk_cols(
-            &wgpu_device()
-                .expect("wgpu device: the run above used one")
-                .device,
-            scheme,
-            k,
-        );
+        let cut = rlx_wgpu::gguf_gpu::gemv_one_row_chunk_cols(&dev.device, scheme, k);
         assert!(
             cut <= 65_535 * shape.cols_per_workgroup as usize,
             "a chunk of {cut} columns needs more workgroups than one dispatch \

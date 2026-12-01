@@ -120,7 +120,8 @@
 //     same per-scheme decode as `dequant_gemv_tiled` — except a Q4_K row that
 //     gives a lane two or more `qs` groups, which hand it one whole group a step
 //     (`dq_q4k_group`) — each output column reduced by one whole **subgroup**
-//     (128 invocations per workgroup, four columns a workgroup) and the lane
+//     (128 invocations per workgroup; `WIDE_COLS` columns a workgroup, the figure
+//     `gguf_gpu::gemv_wide_cols_per_wg_at` derives) and the lane
 //     partials combined by `subgroupAdd`. Below the marker at the end of this
 //     file, because a module that mentions a subgroup built-in anywhere is
 //     refused by wgpu on a device without `Features::SUBGROUP` — and the two
@@ -146,11 +147,10 @@
 // not a third entry point: both arms call the same `dq_*_unit` decode, so what
 // differs between them is the reduction alone.
 //
-// The width does *not* say which columns a workgroup covers: that is `WIDE_COLS`
-// below — the host's `GEMV_WIDE_COLS_PER_WG` — at every width, because the width
-// belongs to the pipeline the driver builds and no host can read it. The
-// workgroup walks its own columns by subgroup stride for that reason;
-// `GEMV_WIDE_COLS_PER_WG`'s doc in `gguf_gpu.rs` carries the argument.
+// The width also says how many columns a workgroup covers: `WIDE_COLS` below, the
+// host's figure spliced in at build, which the walk hands to the subgroups by id.
+// Why the figure follows the width, and why it is spliced rather than read from
+// `@builtin(subgroup_size)` here, is `gguf_gpu::gemv_wide_cols_per_wg_at`'s doc.
 //
 // On this machine (Apple M3 Pro, wgpu over Metal, 2026-10-21) the probe reads
 // subgroup_size=32 with four subgroups in a 128-invocation workgroup, so a wide
@@ -860,10 +860,10 @@ fn dequant_gemv_tiled(
 //
 // Each output column is reduced by one whole subgroup. `@workgroup_size` is 128
 // (the Rust side's `GEMV_WIDE_THREADS`) and a workgroup covers `WIDE_COLS`
-// columns — four, where the tiled arm covers two — handing them to its subgroups
-// by id and taking the ones its id does not reach in further steps; every lane of
-// a column's subgroup walks that column's 32-element units by `sg` instead of by
-// `LANES`. The per-scheme decode is the tiled arm's:
+// columns, the host's figure for the device spliced over it at build, handing them
+// to its subgroups by id and taking the ones its id does not reach in further
+// steps. Every lane of a column's subgroup walks that column's 32-element units by
+// `sg` instead of by `LANES`. The per-scheme decode is the tiled arm's:
 // `dq_q6k_unit` / `dq_q8_0_unit` above, called with this arm's lane stride, so
 // the accumulated products are the same numbers in the same per-lane order; only
 // the final combination differs (a `subgroupAdd` tree instead of `red`'s fixed
@@ -886,12 +886,16 @@ fn dequant_gemv_tiled(
 // ties the two spellings together.
 const WIDE_THREADS: u32 = 128u;
 
-// Output columns one workgroup of either entry covers — the Rust side's
-// `GEMV_WIDE_COLS_PER_WG`, and the bound of the walk that hands them out. Four
-// is the figure the 32-wide subgroup this arm was measured on gives a
-// 128-invocation workgroup, and the walk keeps it four at any width; the header
-// above says why it is not `WIDE_THREADS / sg`.
+// Output columns one workgroup of either entry covers — the bound of the walk
+// that hands them out, and the number the host sizes the dispatch grid from.
+// The literal below is a placeholder: the host splices its own figure over this
+// block at build (`kernels::dequant_gemv_gguf_wide_wgsl`), so the walk and the
+// grid are one number. Why the shader does not compute the figure from its own
+// `@builtin(subgroup_size)`, and what the figure is, is
+// `gguf_gpu::gemv_wide_cols_per_wg_at`'s doc.
+// <<< wide_cols
 const WIDE_COLS: u32 = 4u;
+// >>> wide_cols
 
 // One whole subgroup reduces each output column. A lane's index within its
 // column's subgroup is `subgroup_invocation_id`, and a column is the workgroup's
@@ -910,7 +914,7 @@ fn dequant_gemv_wide(
     // so that a width which does not divide `WIDE_THREADS` still gives each
     // `subgroup_id` its own columns instead of aliasing a lower id's. `max(1u)` is
     // the loop's termination — a stride of zero would never advance — and the
-    // bound is the constant above.
+    // bound is the host's figure above.
     let nsub = max((WIDE_THREADS + sg - 1u) / sg, 1u);
     let nbk = params.k / 256u;        // K-quant blocks per weight row
     let nu = nbk * 8u;                // 32-element units per K-quant row
@@ -967,8 +971,7 @@ const WIDE_ILP: u32 = 2u;
 // The host dispatches this entry only for a chunk whose column count is a whole
 // number of `WIDE_COLS * WIDE_ILP`; every other chunk keeps the entry above. The
 // walk is that entry's — `WIDE_COLS` groups of `WIDE_ILP` columns, handed to the
-// subgroups by id — so the chunk is covered at any width, and the guard inside
-// the walk only bounds the chunk's own end.
+// subgroups by id — and the guard inside the walk only bounds the chunk's own end.
 @compute @workgroup_size(WIDE_THREADS)
 fn dequant_gemv_wide_ilp(
     @builtin(workgroup_id) wid: vec3<u32>,

@@ -96,10 +96,11 @@ kernels, pure Rust deps — no FFI, no submodules.
   of the packed weight, one X read four elements at a time shared across them) —
   or, the default, a subgroup-reduction arm of the same decode (each output
   column reduced by one whole subgroup, `GEMV_WIDE_THREADS` invocations per
-  workgroup; a workgroup covers `GEMV_WIDE_COLS_PER_WG` columns, handing them to
-  its subgroups by `subgroup_id` and taking the ones an id does not reach in
-  further steps, so the grid does not depend on the subgroup width; a Q4_K row
-  that gives a lane two or more of its `qs` groups decodes a whole group a step;
+  workgroup; a workgroup covers the host's figure for the probed width, spliced
+  into the shader at build so the grid and the walk are one number, and hands
+  those columns to its subgroups by `subgroup_id`, taking the ones an id does not
+  reach in further steps; a Q4_K row that gives a lane two or more of its `qs`
+  groups decodes a whole group a step;
   `RLX_WGPU_GEMV_WIDE=shared` restores the workgroup-memory arm). A chunk of
   1 024 columns or more whose columns are a whole number of its workgroups takes
   that arm's wider entry — two contiguous columns per subgroup with an

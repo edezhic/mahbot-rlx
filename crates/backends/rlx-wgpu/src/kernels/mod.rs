@@ -305,8 +305,8 @@ pub const DEQUANT_GEMV_GGUF_WGSL: &str = {
 pub const DEQUANT_GEMV_GGUF_WIDE_WGSL: &str = include_str!("dequant_gemv_gguf.wgsl");
 /// The f16 decode's hardware spelling, spliced over the software block the two
 /// constants above carry between the `dq_f16` markers on a device whose shader
-/// compiler admits it — see [`dequant_gemv_gguf_wgsl`]. Inline rather than a
-/// `.wgsl` file: it is a fragment, not a module.
+/// compiler admits it — see [`dequant_gemv_gguf_no_subgroup_wgsl`]. Inline rather
+/// than a `.wgsl` file: it is a fragment, not a module.
 const DEQUANT_GEMV_GGUF_F16_WGSL: &str = r#"// <<< dq_f16
 fn dq_read_f16_pair(word: u32) -> vec2<f32> {
     return unpack2x16float(word);
@@ -318,21 +318,49 @@ fn dq_read_f16(rel: u32) -> f32 {
 // >>> dq_f16
 "#;
 
-/// The text between `source`'s `dq_f16` markers.
+/// The markers a build splices at: the f16 decode pair, and the wide arm's column
+/// figure.
+const DQ_F16_MARKERS: (&str, &str) = ("// <<< dq_f16\n", "// >>> dq_f16\n");
+const WIDE_COLS_MARKERS: (&str, &str) = ("// <<< wide_cols\n", "// >>> wide_cols\n");
+
+/// The byte range between `source`'s `markers`: a fragment a build splices, so the
+/// shader keeps one spelling of a block whose contents depend on the adapter or on
+/// the device's geometry.
 ///
-/// A `find` where [`marker_at`] cuts at compile time: this cut's answer depends on
-/// the adapter, so it cannot be a `const`, and it runs once per kernel build behind
-/// a `OnceLock`. The text it returns is validated by `gguf_gpu`'s
+/// A `find` where [`marker_at`] cuts at compile time: these cuts' answers depend on
+/// the device, so they cannot be a `const`, and they run once per kernel build
+/// behind a `OnceLock`. The text they name is validated by `gguf_gpu`'s
 /// `one_row_sources_match_the_shader_geometry_and_capabilities`.
-fn dq_f16_block(source: &'static str) -> &'static str {
-    const OPEN: &str = "// <<< dq_f16\n";
-    const CLOSE: &str = "// >>> dq_f16\n";
-    let start = source.find(OPEN).expect("the dq_f16 marker's open line") + OPEN.len();
+fn marked_block(source: &str, (open, close): (&str, &str)) -> std::ops::Range<usize> {
+    let start = source
+        .find(open)
+        .unwrap_or_else(|| panic!("the marker {open:?} is not in the source"))
+        + open.len();
     let end = start
         + source[start..]
-            .find(CLOSE)
-            .expect("the dq_f16 marker's close line");
-    &source[start..end]
+            .find(close)
+            .unwrap_or_else(|| panic!("the marker {close:?} does not follow {open:?}"));
+    start..end
+}
+
+/// `source` with the block between `markers` replaced by `replacement`, cut at the
+/// markers' offsets rather than at the block's text, so a block whose text also
+/// occurs elsewhere is still spliced once. A `replacement` equal to the block leaves
+/// `source` untouched, borrowed when it came in that way.
+fn splice_block(
+    source: std::borrow::Cow<'static, str>,
+    markers: (&str, &str),
+    replacement: &str,
+) -> std::borrow::Cow<'static, str> {
+    let block = marked_block(&source, markers);
+    if &source[block.clone()] == replacement {
+        return source;
+    }
+    let mut spliced = String::with_capacity(source.len() + replacement.len());
+    spliced.push_str(&source[..block.start]);
+    spliced.push_str(replacement);
+    spliced.push_str(&source[block.end..]);
+    spliced.into()
 }
 
 /// Which spelling of the f16 decode pair a source carries.
@@ -351,31 +379,57 @@ pub(crate) enum F16Decode {
 /// block replaced by [`DEQUANT_GEMV_GGUF_F16_WGSL`]'s hardware pair where
 /// [`F16Decode::Hardware`].
 pub(crate) fn gemv_gguf_source(wide: bool, f16: F16Decode) -> std::borrow::Cow<'static, str> {
-    let base = if wide {
-        DEQUANT_GEMV_GGUF_WIDE_WGSL
+    let base: std::borrow::Cow<'static, str> = if wide {
+        DEQUANT_GEMV_GGUF_WIDE_WGSL.into()
     } else {
-        DEQUANT_GEMV_GGUF_WGSL
+        DEQUANT_GEMV_GGUF_WGSL.into()
     };
-    if f16 == F16Decode::Software {
-        return base.into();
+    match f16 {
+        F16Decode::Software => base,
+        F16Decode::Hardware => {
+            let hardware = &DEQUANT_GEMV_GGUF_F16_WGSL
+                [marked_block(DEQUANT_GEMV_GGUF_F16_WGSL, DQ_F16_MARKERS)];
+            splice_block(base, DQ_F16_MARKERS, hardware)
+        }
     }
-    base.replace(dq_f16_block(base), dq_f16_block(DEQUANT_GEMV_GGUF_F16_WGSL))
-        .into()
 }
 
-/// [`gemv_gguf_source`] for this process's adapter: the hardware spelling where
-/// [`crate::device::shader_f16_in_f32_supported`] says its shader compiler admits
-/// the unpack builtin, the software pair where it does not. The answer comes from
-/// the singleton, not the caller's device (`Device` exposes no downlevel flags), on
-/// the crate's one-device-per-process rule — the argument
+/// The f16 decode spelling this process's adapter admits, from
+/// [`crate::device::shader_f16_in_f32_supported`]. The answer comes from the
+/// singleton, not the caller's device (`Device` exposes no downlevel flags), on the
+/// crate's one-device-per-process rule — the argument
 /// [`crate::device::device_queue`] makes.
-pub(crate) fn dequant_gemv_gguf_wgsl(wide: bool) -> std::borrow::Cow<'static, str> {
-    let f16 = if crate::device::shader_f16_in_f32_supported() {
+fn adapter_f16() -> F16Decode {
+    if crate::device::shader_f16_in_f32_supported() {
         F16Decode::Hardware
     } else {
         F16Decode::Software
-    };
-    gemv_gguf_source(wide, f16)
+    }
+}
+
+/// [`gemv_gguf_source`]'s module up to the subgroup arm's marker, for this
+/// process's adapter: the two entries every device can create, with the f16 spelling
+/// [`adapter_f16`] picks.
+pub(crate) fn dequant_gemv_gguf_no_subgroup_wgsl() -> std::borrow::Cow<'static, str> {
+    gemv_gguf_source(false, adapter_f16())
+}
+
+/// [`gemv_gguf_source`]'s wide module with `cols_per_wg` spliced over the shader's
+/// `WIDE_COLS`: the columns one workgroup walks, the same figure the encoder sizes
+/// the dispatch grid from, so the walk and the grid are one number. Why the figure
+/// is spliced rather than read in the shader is `gguf_gpu::gemv_wide_cols_per_wg_at`'s
+/// doc.
+pub(crate) fn gemv_gguf_wide_source(
+    cols_per_wg: u32,
+    f16: F16Decode,
+) -> std::borrow::Cow<'static, str> {
+    let declaration = format!("const WIDE_COLS: u32 = {cols_per_wg}u;\n");
+    splice_block(gemv_gguf_source(true, f16), WIDE_COLS_MARKERS, &declaration)
+}
+
+/// [`gemv_gguf_wide_source`] for this process's adapter.
+pub(crate) fn dequant_gemv_gguf_wide_wgsl(cols_per_wg: u32) -> std::borrow::Cow<'static, str> {
+    gemv_gguf_wide_source(cols_per_wg, adapter_f16())
 }
 
 /// The shader that reads the adapter's real subgroup width and how many of them
@@ -6575,7 +6629,7 @@ pub fn matmul_bt_kernel(device: &wgpu::Device) -> &'static Kernel {
 }
 pub fn dequant_gemv_gguf_kernel(device: &wgpu::Device) -> &'static Kernel {
     DEQUANT_GEMV_GGUF.get_or_init(|| {
-        let source = dequant_gemv_gguf_wgsl(false);
+        let source = dequant_gemv_gguf_no_subgroup_wgsl();
         build_kernel_ro_u_ro_rw(
             device,
             "rlx-wgpu dequant_gemv_gguf",
@@ -6590,7 +6644,7 @@ pub fn dequant_gemv_gguf_kernel(device: &wgpu::Device) -> &'static Kernel {
 /// column's contraction.
 pub fn dequant_gemv_gguf_tiled_kernel(device: &wgpu::Device) -> &'static Kernel {
     DEQUANT_GEMV_GGUF_TILED.get_or_init(|| {
-        let source = dequant_gemv_gguf_wgsl(false);
+        let source = dequant_gemv_gguf_no_subgroup_wgsl();
         build_kernel_ro_u_ro_rw(
             device,
             "rlx-wgpu dequant_gemv_gguf_tiled",
@@ -6605,14 +6659,18 @@ pub fn dequant_gemv_gguf_tiled_kernel(device: &wgpu::Device) -> &'static Kernel 
 /// the lane partials combined by `subgroupAdd`.
 ///
 /// Built from the whole file ([`DEQUANT_GEMV_GGUF_WIDE_WGSL`], with the f16 block
-/// spliced where the adapter admits it) rather than the prefix up to this arm's
-/// marker: only the wide module names a subgroup built-in, and wgpu refuses such a
-/// module without `Features::SUBGROUP`. The caller reaches this constructor only
-/// after `gguf_gpu::gemv_subgroup_probe` has read a width on a device carrying the
-/// feature.
-pub fn dequant_gemv_gguf_wide_kernel(device: &wgpu::Device) -> &'static Kernel {
+/// spliced where the adapter admits it and `cols_per_wg` spliced over the walk's
+/// bound by `dequant_gemv_gguf_wide_wgsl`) rather than the prefix up to this
+/// arm's marker: only the wide module names a subgroup built-in, and wgpu refuses
+/// such a module without `Features::SUBGROUP`. The caller reaches this constructor
+/// only after `gguf_gpu::gemv_subgroup_probe` has read a width on a device
+/// carrying the feature, and passes the figure its dispatch grid is sized from —
+/// `gguf_gpu::gemv_wide_cols_per_wg` — so the walk and the grid are one number. The
+/// figure is honoured on the first build only, which is enough because the probe
+/// behind it is cached for the process.
+pub fn dequant_gemv_gguf_wide_kernel(device: &wgpu::Device, cols_per_wg: u32) -> &'static Kernel {
     DEQUANT_GEMV_GGUF_WIDE.get_or_init(|| {
-        let source = dequant_gemv_gguf_wgsl(true);
+        let source = dequant_gemv_gguf_wide_wgsl(cols_per_wg);
         build_kernel_ro_u_ro_rw(
             device,
             "rlx-wgpu dequant_gemv_gguf_wide",
@@ -6625,12 +6683,16 @@ pub fn dequant_gemv_gguf_wide_kernel(device: &wgpu::Device) -> &'static Kernel {
 /// The subgroup arm's ILP entry: `WIDE_ILP` output columns a subgroup, an
 /// independent accumulator each and one X read shared between them, so a lane
 /// keeps two rows' loads in flight where the entry above keeps one. Same bind
-/// layout and same module as [`dequant_gemv_gguf_wide_kernel`]; the host
-/// dispatches it only for a chunk whose columns are a whole number of
-/// workgroups.
-pub fn dequant_gemv_gguf_wide_ilp_kernel(device: &wgpu::Device) -> &'static Kernel {
+/// layout and same module as [`dequant_gemv_gguf_wide_kernel`] — `cols_per_wg`
+/// included, which its walk multiplies by `WIDE_ILP`; the host dispatches it only
+/// for a chunk whose columns are a whole number of its
+/// `cols_per_wg * WIDE_ILP` workgroup spans.
+pub fn dequant_gemv_gguf_wide_ilp_kernel(
+    device: &wgpu::Device,
+    cols_per_wg: u32,
+) -> &'static Kernel {
     DEQUANT_GEMV_GGUF_WIDE_ILP.get_or_init(|| {
-        let source = dequant_gemv_gguf_wgsl(true);
+        let source = dequant_gemv_gguf_wide_wgsl(cols_per_wg);
         build_kernel_ro_u_ro_rw(
             device,
             "rlx-wgpu dequant_gemv_gguf_wide_ilp",

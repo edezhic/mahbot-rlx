@@ -183,7 +183,7 @@ Generated from [`known_issues.rs`](../crates/core/rlx-runtime/src/doctor/known_i
 **the one-row packed multiply is unexercised on DX12 and on Vulkan** (info)
 
 - **Symptom:** `wgpu on DX12 or Vulkan: the one-row packed multiply has never run here`
-- **Cause:** Accepted risk, not a defect report. The one-row packed multiply's grid and column walk are independent of the subgroup width by construction — GEMV_WIDE_COLS_PER_WG in crates/backends/rlx-wgpu/src/gguf_gpu.rs carries the argument — which is what a backend that picks a width per pipeline (Vulkan's VK_EXT_subgroup_size_control) needs, and no host can ask a pipeline what width it got. Neither backend is reachable here (no DX12 rig, no Vulkan ICD), so the behaviour there rests on that construction and on device-free tests, not on a run.
+- **Cause:** Accepted risk, not a defect report. The one-row packed multiply's column spread follows the subgroup width the host probes (gemv_wide_cols_per_wg_at in crates/backends/rlx-wgpu/src/gguf_gpu.rs), and that width is the probe pipeline's: no host can ask a pipeline what width it got, and Vulkan's VK_EXT_subgroup_size_control picks one per pipeline — under ALLOW_VARYING_SUBGROUP_SIZE even within a dispatch. What a mismatch then costs is that function's doc. Neither backend is reachable here (no DX12 rig, no Vulkan ICD), so the behaviour there rests on that construction and on device-free tests, not on a run.
 - **Fix:** Nothing to do: the grid is complete at every width. If a one-row packed multiply returns a wrong value on DX12 or Vulkan, report it with `cargo rlx doctor --report`.
 
 ## RLX-VULKAN-001
