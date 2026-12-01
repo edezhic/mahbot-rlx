@@ -490,6 +490,14 @@ the arm is not the shipped arrangement's numbers — and a value that is neither
 nor `1` is refused by name before any work. The lane count, the price a row pays for
 a batch and the readings behind both live in `crates/mahbot-inference/src/lanes.rs`.
 
+`MAHBOT_LANGUAGE=0` reads every piece of a recording on its own language verdict, in
+place of deciding the recording's language once and holding it over the pieces that
+named another, so the two arms can be compared on one tree. A run with it set writes
+no record — a take on the arm is not the shipped arrangement's numbers — and a value
+that is not a boolean is refused by name before any work. The rule, the vote it is
+decided by and the readings behind both live in
+`crates/mahbot-inference/src/transcribe.rs`.
+
 `MAHBOT_DEVICE=<gpu|cpu|auto>` names the device a run compiles for, read before any
 device is probed: `gpu` and `cpu` force the choice, `auto` (or unset) lets the product
 ask for the graphics device first and continue on the processor where it does not come

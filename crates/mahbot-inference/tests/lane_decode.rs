@@ -256,31 +256,6 @@ fn a_lane_reads_what_its_own_one_row_step_reads() {
     );
 }
 
-/// Run `body` with `MAHBOT_LANES` at `value`, then put the key back — including on a panic.
-///
-/// [`support::with_env`] is not this: it sets a key through `rlx_ir::env`, and `MAHBOT_LANES` is
-/// read with `std::env` by the product's own switch, so it has to be set the same way.
-fn with_lanes<T>(value: &str, body: impl FnOnce() -> T) -> T {
-    struct Restore(Option<std::ffi::OsString>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            // SAFETY: both subjects of this file hold `support::solo` for their whole length and
-            // the recipe runs this binary with `--test-threads=1`, so nothing else in this
-            // process is running while the key is set.
-            match self.0.take() {
-                Some(previous) => unsafe { std::env::set_var("MAHBOT_LANES", previous) },
-                None => unsafe { std::env::remove_var("MAHBOT_LANES") },
-            }
-        }
-    }
-    let restore = Restore(std::env::var_os("MAHBOT_LANES"));
-    // SAFETY: as above — the subject is exclusive for the body's length.
-    unsafe { std::env::set_var("MAHBOT_LANES", value) };
-    let out = body();
-    drop(restore);
-    out
-}
-
 /// **The long recording reads as it does today.** The pinned 318 s recording through the
 /// product call with the lanes and without them, region for region: same bounds, same read
 /// flags, same transcripts and labels. This is the row whose price the lanes pay, so it is the
@@ -321,8 +296,10 @@ fn the_long_recording_reads_the_same_with_and_without_lanes() {
     );
 
     let before = lanes::batches();
-    let with = with_lanes("1", || transcriber.transcribe_file(&recording))
-        .expect("the lane arm reads the recording");
+    let with = support::with_switch("MAHBOT_LANES", "1", || {
+        transcriber.transcribe_file(&recording)
+    })
+    .expect("the lane arm reads the recording");
     let batched = lanes::batches();
     assert!(
         batched > before,
@@ -330,15 +307,19 @@ fn the_long_recording_reads_the_same_with_and_without_lanes() {
     );
     // A second lane call in the same process: the graph is the pair's, so this one reuses it —
     // and every lane's slot, cursor and padding row has to have been reset by the first.
-    let again = with_lanes("1", || transcriber.transcribe_file(&recording))
-        .expect("a second lane call reads the recording");
+    let again = support::with_switch("MAHBOT_LANES", "1", || {
+        transcriber.transcribe_file(&recording)
+    })
+    .expect("a second lane call reads the recording");
     assert!(
         lanes::batches() > batched,
         "the second lane call in one process ran no batch"
     );
     let batched = lanes::batches();
-    let without = with_lanes("0", || transcriber.transcribe_file(&recording))
-        .expect("the one-at-a-time arm reads the recording");
+    let without = support::with_switch("MAHBOT_LANES", "0", || {
+        transcriber.transcribe_file(&recording)
+    })
+    .expect("the one-at-a-time arm reads the recording");
     assert_eq!(
         lanes::batches(),
         batched,

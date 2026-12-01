@@ -17,7 +17,9 @@
 //! * `corpus/music/` — the music pool, with the list its code treats as
 //!   authoritative;
 //! * `wake-corpus/` — the synthesized corpus the wake-word build renders: one
-//!   clip per phrase and voice, and the clone spans cut from the corpus.
+//!   clip per phrase and voice, and the clone spans cut from the corpus;
+//! * `asr-samples/` — the recordings the ordinary test round checks the
+//!   transcription's language rule on; nothing in the product reads them.
 
 use std::path::PathBuf;
 
@@ -62,6 +64,14 @@ pub fn wake_corpus() -> PathBuf {
     root().join("wake-corpus")
 }
 
+/// The recordings the ordinary test round pins: a few minutes of speech each, in one
+/// language, in the recognition path's own rate and width. Nothing in the product reads
+/// them — they are the material [`crate::transcribe`]'s language rule is checked on.
+#[must_use]
+pub fn asr_samples() -> PathBuf {
+    root().join("asr-samples")
+}
+
 /// `dir`, or the error naming it: the tree is provisioned by hand, so an absent
 /// directory is a failure and never a created one or a substitute.
 pub(crate) fn require_dir(dir: PathBuf, what: &str) -> Result<PathBuf> {
@@ -95,6 +105,7 @@ mod tests {
         assert_eq!(suffix(corpus()), Path::new("corpus/real-audio"));
         assert_eq!(suffix(music()), Path::new("corpus/music"));
         assert_eq!(suffix(wake_corpus()), Path::new("wake-corpus"));
+        assert_eq!(suffix(asr_samples()), Path::new("asr-samples"));
     }
 
     /// An absent directory is an error that names the full path — the contract

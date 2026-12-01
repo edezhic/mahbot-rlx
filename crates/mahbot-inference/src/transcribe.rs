@@ -26,10 +26,11 @@
 //! placeholder or a loop, not a reading of the audio, and the region says so with
 //! its label and `read = false` rather than handing a caller words nobody said.
 //!
-//! What this module does **not** establish is anything about a transcript's
-//! content: the guards detect loops, density and placeholders, not wrong words. The
-//! pinned music pool the music check reads lives in [`crate::music`], not in this
-//! surface.
+//! It does establish one thing about a transcript's content — its language, decided once
+//! from the pieces' own verdicts and held for the whole recording (`read_pieces`). What
+//! the guards do not establish is anything about the words: loops, density and
+//! placeholders, not wrong words. The pinned music pool the music check reads lives in
+//! [`crate::music`], not in this surface.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -798,10 +799,13 @@ impl Transcriber {
         // front, prefill and decode are separate graphs, summed by `Walk::pieces`, and the
         // rung census beside them is what `read_pieces` read — each rung's chunks and the
         // group size it was compiled at, the number the encoder-tail arrangement is chosen
-        // on, which no record column carries. The `tagger+mask` field is the mel, the
-        // window passes and the mask overlapped under them; `plan` is the spans, the cut
-        // and the tiling alone. The value is read truthily, as `rlx_ir::env::flag` spells
-        // it: `=0`, `=false`, `=off` and `=no` are off.
+        // on, which no record column carries. `read_pieces` prints the recording's language
+        // beside it: the one its pieces agreed on and how many of them were read again, or
+        // why nothing was declared.
+        // The `tagger+mask` field is the mel, the window passes and the mask overlapped
+        // under them; `plan` is the spans, the cut and the tiling alone. The value is read
+        // truthily, as `rlx_ir::env::flag` spells it: `=0`, `=false`, `=off` and `=no` are
+        // off.
         let split = std::env::var("MAHBOT_PHASE_SPLIT").is_ok_and(|v| {
             !matches!(
                 v.trim().to_ascii_lowercase().as_str(),
@@ -809,7 +813,8 @@ impl Transcriber {
             )
         });
         // Each chunk read once, on its own prompt, and its words kept only where the guards
-        // stand behind them.
+        // stand behind them — then the pieces that named another language than the
+        // recording's read once more with it declared.
         let Pieces {
             walk,
             answers,
@@ -1054,6 +1059,12 @@ enum Batched {
 /// it did — one group's front end, then its chunks' prompts, prefills and decodes, in order —
 /// and builds nothing extra. So does a row whose lane route will not build or feed on this
 /// adapter: the route is never the reason a call fails.
+///
+/// The reading is then held to one language ([`recording_language`]): the pieces that named
+/// another are read once more with the recording's language declared ([`read_declared`]), and
+/// only those — a piece that agreed is not read twice. That is the one place in the product
+/// where a recording's language is decided, and it is decided from the recording itself, so
+/// nothing is calibrated per recording, speaker or voice.
 fn read_pieces(
     pair: &Arc<Pair>,
     decoder: &Decoder,
@@ -1073,6 +1084,10 @@ fn read_pieces(
     let price = lanes::price(pair.body.config(), listen::RUNG_CAPACITY, speech);
     // The A/B arm, resolved once: a value that is neither `0` nor `1` stops the call by name.
     let arm = lanes::resolved()?.0;
+    // The language rule's own arm, resolved the same way and before any work: `MAHBOT_LANGUAGE=0`
+    // reads every piece on its own verdict, the route the rule replaced, so the two arms can be
+    // compared in one process.
+    let (held, _) = resolved()?;
     // What the pieces have done about the lanes so far: the arm and the price decide whether a
     // rung may try at all, and a rung that cannot batch says why.
     let mut batched = if !arm {
@@ -1132,6 +1147,49 @@ fn read_pieces(
         drop(clip);
     }
     readings.sort_unstable_by_key(|&(index, _)| index);
+    let language = if held {
+        recording_language(&readings)
+    } else {
+        Language::None("MAHBOT_LANGUAGE=0".to_string())
+    };
+    match language {
+        Language::One(language) => {
+            let re_read = strays(&readings, language);
+            if census {
+                eprintln!(
+                    "language: {} over {} pieces, {} of them read again",
+                    language.name,
+                    chunks.len(),
+                    re_read.len()
+                );
+            }
+            if !re_read.is_empty() {
+                let mut again = Vec::with_capacity(re_read.len());
+                // A second pass that cannot run is not a reason to lose a transcript the call
+                // already has: the pieces it did read take their new reading, and every other
+                // keeps the first pass's.
+                if let Err(error) = read_declared(
+                    pair,
+                    decoder,
+                    audio,
+                    chunks,
+                    &re_read,
+                    &language.declaration(),
+                    &mut again,
+                ) {
+                    eprintln!(
+                        "language: {error:#} — the pieces it did not read keep their first reading"
+                    );
+                }
+                hold_language(&mut readings, again);
+            }
+        }
+        Language::None(why) => {
+            if census {
+                eprintln!("language: none ({why})");
+            }
+        }
+    }
     let pieces: Vec<(listen::Walk, Option<String>)> =
         readings.into_iter().map(|(_, reading)| reading).collect();
     let (walk, answers) = listen::Walk::pieces(frames_of(audio.len()), pieces);
@@ -1141,6 +1199,162 @@ fn read_pieces(
         rungs,
         lanes: batched,
     })
+}
+
+/// The verdict a piece is evidence with: its own, when it named a language. A piece that named
+/// none — hum, silence and noise, which the recogniser answers `language None` or with no text
+/// marker at all — is audio the model declined to read: its verdict says nothing about the
+/// recording, and declaring a language to it would remove its escape hatch and make it invent
+/// words. What the guards said about the words is not consulted: a piece that named a language
+/// is not hum, and a re-read the guards refuse again leaves the first reading standing
+/// ([`hold_language`]).
+fn evidence(reading: &(listen::Walk, Option<String>)) -> Option<&listen::Verdict> {
+    reading.0.language.as_ref()
+}
+
+/// The verdict a recording's pieces reached on its language, as the phase line states it.
+enum Language<'a> {
+    /// The one most pieces named.
+    One(&'a listen::Verdict),
+    /// Nothing is declared, and why: no piece named a language, or a tie for the most.
+    None(String),
+}
+
+/// The recording-language rule as this call resolved it: whether a recording's language is held
+/// over its pieces, and whether `MAHBOT_LANGUAGE` was named at all — which screens a take,
+/// because a record carries the shipped arrangement's numbers only. `MAHBOT_LANGUAGE=0` reads
+/// every piece on its own verdict, the route the rule replaced, so the two arms can be compared
+/// in one process. Read per call rather than latched, which is what lets a check do that.
+///
+/// # Errors
+/// `MAHBOT_LANGUAGE` is set and is not a boolean.
+pub(crate) fn resolved() -> Result<(bool, bool)> {
+    resolved_of(std::env::var_os("MAHBOT_LANGUAGE"))
+}
+
+/// [`resolved`] over an explicit value, so the parse is testable without touching the
+/// process's environment: unset is on and unnamed, and a value that is not a boolean is refused
+/// by name rather than defaulted, like every other `MAHBOT_*` switch.
+fn resolved_of(value: Option<std::ffi::OsString>) -> Result<(bool, bool)> {
+    let Some(value) = value else {
+        return Ok((true, false));
+    };
+    let enabled = match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        other => bail!("MAHBOT_LANGUAGE `{other}` is not a boolean (0/1, off/on)"),
+    };
+    Ok((enabled, true))
+}
+
+/// The recording's language: the one most of its pieces named, compared without case — the
+/// model's spelling of a name is not the name. A tie for the most is not a majority — declaring
+/// one of two tied languages would translate the other half of the recording — and a recording
+/// whose pieces named none has no language, so nothing is declared and it is read exactly as it
+/// was before the rule existed.
+fn recording_language(readings: &[(usize, (listen::Walk, Option<String>))]) -> Language<'_> {
+    let mut tally: Vec<(usize, &listen::Verdict)> = Vec::new();
+    for verdict in readings.iter().filter_map(|(_, reading)| evidence(reading)) {
+        match tally
+            .iter_mut()
+            .find(|(_, held)| held.name.eq_ignore_ascii_case(&verdict.name))
+        {
+            Some((count, _)) => *count += 1,
+            None => tally.push((1, verdict)),
+        }
+    }
+    let most = tally.iter().map(|(count, _)| *count).max().unwrap_or(0);
+    let mut top = tally.iter().filter(|(count, _)| *count == most);
+    match (top.next(), top.next()) {
+        (None, _) => Language::None("no piece named a language".to_string()),
+        (Some((_, language)), None) => Language::One(language),
+        (Some(_), Some(_)) => Language::None(format!(
+            "a tie between {}",
+            tally
+                .iter()
+                .filter(|(count, _)| *count == most)
+                .map(|(_, verdict)| verdict.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// The pieces whose own verdict named a language other than the recording's: the only pieces
+/// the recording's language is declared to. Compared without case, as the vote is, so a piece
+/// that spelled the recording's language differently is not read again for it.
+fn strays(
+    readings: &[(usize, (listen::Walk, Option<String>))],
+    language: &listen::Verdict,
+) -> Vec<usize> {
+    readings
+        .iter()
+        .filter(|(_, reading)| {
+            evidence(reading).is_some_and(|own| !own.name.eq_ignore_ascii_case(&language.name))
+        })
+        .map(|&(index, _)| index)
+        .collect()
+}
+
+/// The pieces `indexes` read again with the recording's language declared: their front end
+/// built once per frame count, each piece's prompt closed by `declaration`, the tag the model
+/// wrote. A second pass over a handful of pieces does not pay the lane price
+/// ([`crate::lanes`]), so every piece here is read one at a time, on the single-window front end
+/// [`listen::Clip::declaring`] builds — one group per frame count is the whole grouping.
+fn read_declared(
+    pair: &Arc<Pair>,
+    decoder: &Decoder,
+    audio: &[f32],
+    chunks: &[Span],
+    indexes: &[usize],
+    declaration: &[usize],
+    again: &mut Vec<(usize, (listen::Walk, Option<String>))>,
+) -> Result<()> {
+    let mut shapes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &index in indexes {
+        shapes
+            .entry(chunk_frames(chunks[index])?)
+            .or_default()
+            .push(index);
+    }
+    for (frames, indexes) in &shapes {
+        let mut clip = listen::Clip::declaring(pair, decoder, *frames, declaration)
+            .with_context(|| format!("building the {frames}-frame declared-language graphs"))?;
+        read_groups(
+            &mut clip,
+            &[indexes.as_slice()],
+            audio,
+            chunks,
+            *frames,
+            again,
+        )?;
+    }
+    Ok(())
+}
+
+/// Hold the recording's language over the pieces it re-read: a second reading that came back
+/// with words replaces the first, and one that came back with nothing leaves the first pass's
+/// reading standing — a piece the call had read must never end up unread because of this rule.
+fn hold_language(
+    readings: &mut [(usize, (listen::Walk, Option<String>))],
+    again: Vec<(usize, (listen::Walk, Option<String>))>,
+) {
+    for (index, (mut walk, answer)) in again {
+        let Some((_, (first, held))) = readings.iter_mut().find(|(at, _)| *at == index) else {
+            continue;
+        };
+        // A re-read with words is the reading, carrying the first pass's cost with its own; one
+        // that said nothing leaves the first pass's reading standing, with the second pass's
+        // cost joined to it. Either way the sums are the call's whole work.
+        match answer {
+            Some(answer) => {
+                walk.join(first);
+                *first = walk;
+                *held = Some(answer);
+            }
+            None => first.join(&walk),
+        }
+    }
 }
 
 /// One rung's pieces through the lanes: the lane graph, then the rung's whole front end, then
@@ -1483,6 +1697,163 @@ fn retime(regions: Vec<Region>, rate: u32, samples: usize) -> Vec<Region> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One piece's reading for the language rules below: the language it named and the words
+    /// the guards kept of it.
+    fn reading(
+        index: usize,
+        language: Option<&str>,
+        words: Option<&str>,
+    ) -> (usize, (listen::Walk, Option<String>)) {
+        let walk = listen::Walk {
+            frames: 96,
+            prompt_rows: 95,
+            capacity: 16,
+            generated: Vec::new(),
+            next: listen::ASR_EOS,
+            truncated: false,
+            text: words.unwrap_or_default().to_string(),
+            language: language.map(|name| listen::Verdict {
+                name: name.to_string(),
+                ids: vec![11528, 8522],
+            }),
+            values: Vec::new(),
+            build_ms: 0.0,
+            front_ms: 0.0,
+            prefill_ms: 0.0,
+            decode_times: Vec::new(),
+        };
+        (index, (walk, words.map(str::to_string)))
+    }
+
+    /// The recording's language is the one most of its pieces named, and the pieces that named
+    /// another are the only ones read again. A tie is not a majority, and a recording whose
+    /// pieces named none has no language.
+    #[test]
+    fn the_recording_speaks_the_language_most_of_its_pieces_named() {
+        let pieces = [
+            reading(0, Some("Russian"), Some("первый")),
+            reading(1, Some("Russian"), Some("второй")),
+            // The stray: its own verdict, and words the guards kept.
+            reading(2, Some("English"), Some("We left, brother.")),
+            // The same language in another case is the same language, not a second one.
+            reading(3, Some("russian"), Some("третий")),
+            // No verdict: not evidence, and never read again.
+            reading(4, None, Some("четвёртый")),
+            // A verdict whose words the guards refused still votes, and is read again.
+            reading(5, Some("English"), None),
+        ];
+        let Language::One(language) = recording_language(&pieces) else {
+            panic!("most pieces named Russian");
+        };
+        assert_eq!(language.name, "Russian");
+        assert_eq!(
+            language.declaration(),
+            [11528, 8522, listen::ASR_TEXT],
+            "the declaration is the model's own tag, closed by the marker"
+        );
+        assert_eq!(
+            strays(&pieces, language),
+            [2, 5],
+            "the pieces that disagreed, and no other"
+        );
+
+        let tied = [
+            reading(0, Some("Russian"), Some("раз")),
+            reading(1, Some("English"), Some("one")),
+        ];
+        match recording_language(&tied) {
+            Language::None(why) => assert!(why.contains("tie"), "{why}"),
+            Language::One(language) => panic!(
+                "a tie is not a majority, but {} was declared",
+                language.name
+            ),
+        }
+        let none = [reading(0, None, Some("шум")), reading(1, None, None)];
+        assert!(
+            matches!(recording_language(&none), Language::None(_)),
+            "no verdicts, nothing declared"
+        );
+    }
+
+    /// A second pass never loses a reading: the pieces it re-read take their new reading when
+    /// it has words, and keep the first pass's when it has none. The reading that stands is
+    /// priced by both passes, so the phase line's sums remain the call's whole work.
+    #[test]
+    fn a_second_pass_that_says_nothing_leaves_the_first_reading_standing() {
+        let mut readings = [
+            reading(0, Some("English"), Some("We left, brother.")),
+            reading(1, Some("English"), Some("And nowhere to evacuate.")),
+            reading(2, Some("Russian"), Some("не тронуто")),
+        ];
+        for index in 0..2 {
+            let walk = &mut readings[index].1.0;
+            walk.build_ms = 10.0;
+            walk.front_ms = 20.0;
+            walk.prefill_ms = 30.0;
+            walk.decode_times = vec![1.0, 2.0];
+        }
+        let mut first = reading(0, Some("Russian"), Some("Уехали, брат."));
+        first.1.0.build_ms = 5.0;
+        first.1.0.front_ms = 6.0;
+        first.1.0.prefill_ms = 7.0;
+        first.1.0.decode_times = vec![3.0];
+        // The declaration made the piece say nothing at all: not a reason to lose it.
+        let mut silent = reading(1, Some("Russian"), None);
+        silent.1.0.build_ms = 4.0;
+        silent.1.0.front_ms = 5.0;
+        silent.1.0.prefill_ms = 6.0;
+        silent.1.0.decode_times = vec![4.0];
+        hold_language(&mut readings, vec![first, silent]);
+        assert_eq!(
+            readings[0].1.1.as_deref(),
+            Some("Уехали, брат."),
+            "a re-read with words is the reading"
+        );
+        assert_eq!(
+            (
+                readings[0].1.0.build_ms,
+                readings[0].1.0.front_ms,
+                readings[0].1.0.prefill_ms
+            ),
+            (15.0, 26.0, 37.0),
+            "the standing reading carries both passes' cost"
+        );
+        let mut steps = readings[0].1.0.decode_times.clone();
+        steps.sort_by(f64::total_cmp);
+        assert_eq!(steps, [1.0, 2.0, 3.0], "both passes' steps are in the sum");
+        assert_eq!(
+            readings[1].1.1.as_deref(),
+            Some("And nowhere to evacuate."),
+            "a re-read with nothing leaves the first pass's reading standing"
+        );
+        assert_eq!(
+            (
+                readings[1].1.0.build_ms,
+                readings[1].1.0.front_ms,
+                readings[1].1.0.prefill_ms
+            ),
+            (14.0, 25.0, 36.0),
+            "a re-read that said nothing is still the call's work"
+        );
+        assert_eq!(readings[1].1.0.decode_times, [1.0, 2.0, 4.0]);
+        assert_eq!(
+            readings[2].1.1.as_deref(),
+            Some("не тронуто"),
+            "a piece that agreed is not read twice"
+        );
+    }
+
+    /// The rule's own arm: unset is the shipped route and unnamed, a boolean picks an arm and
+    /// names it (which screens a take), and anything else is refused rather than defaulted.
+    #[test]
+    fn the_language_arm_parses_like_every_other_switch() {
+        assert_eq!(resolved_of(None).unwrap(), (true, false));
+        assert_eq!(resolved_of(Some("1".into())).unwrap(), (true, true));
+        assert_eq!(resolved_of(Some("off".into())).unwrap(), (false, true));
+        let error = format!("{:#}", resolved_of(Some("2".into())).unwrap_err());
+        assert!(error.contains("MAHBOT_LANGUAGE `2`"), "{error}");
+    }
 
     /// Spans walked through [`cut`] one by one: the production path the tests below take,
     /// with the span's label left out (that is what the call itself carries).

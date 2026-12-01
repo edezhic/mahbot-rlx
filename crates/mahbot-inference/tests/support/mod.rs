@@ -256,6 +256,31 @@ pub fn with_env<T>(key: &str, value: &str, body: impl FnOnce() -> T) -> T {
     body()
 }
 
+/// [`with_env`] for a key the product reads with `std::env` — its own `MAHBOT_*` switches —
+/// which `rlx_ir::env` does not reach.
+///
+/// # Safety
+/// The caller is the only subject running — [`solo`], or a lock of its own that holds the
+/// process for the body's length: `std::env::set_var` is unsafe while another thread may read
+/// the environment.
+pub fn with_switch<T>(key: &str, value: &str, body: impl FnOnce() -> T) -> T {
+    struct Restore(String, Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: as for the set below — the key is put back on this thread, and the
+            // caller holds the process for the body's length.
+            match self.1.take() {
+                Some(previous) => unsafe { std::env::set_var(&self.0, previous) },
+                None => unsafe { std::env::remove_var(&self.0) },
+            }
+        }
+    }
+    let _restore = Restore(key.to_string(), std::env::var_os(key));
+    // SAFETY: the caller holds the process for the body's length.
+    unsafe { std::env::set_var(key, value) };
+    body()
+}
+
 /// Run `body` with the im2col panel budget (`RLX_WGPU_IM2COL_PANEL_BYTES`) at `value` — `None`
 /// for the shipped figure — then put the key back and reload the snapshot it is read from.
 /// The budget is read from a cached snapshot, so the reload is part of the lever on both sides

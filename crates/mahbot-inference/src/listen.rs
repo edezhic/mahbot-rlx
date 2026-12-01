@@ -62,10 +62,63 @@ pub const ASR_TAIL_IDS: [usize; 6] = [151670, 151645, 198, 151644, 77091, 198];
 pub const ASR_EOS: usize = 151645;
 /// The `<asr_text>` token a recognition answer's own language tag ends with: the
 /// recogniser writes `language <name> <asr_text>` and the transcript follows, so
-/// everything up to this marker is stripped (`Clip::run`). A `language None` answer —
+/// everything up to this marker is stripped (`answer`). A `language None` answer —
 /// what unintelligible or non-speech audio gets — leaves nothing after the marker, and
 /// the chunk comes back with nothing read.
 pub const ASR_TEXT: usize = 151704;
+
+/// The name the recogniser writes for a piece it heard no language in — hum, silence,
+/// low-level noise. It is the model's own escape hatch and not a language: a piece that
+/// answers it named no language at all.
+const NO_LANGUAGE: &str = "None";
+
+/// The language one piece's answer named, as the recogniser wrote it. Every answer opens
+/// with a `language <name>` tag in front of its text marker, which is the model's own
+/// verdict on the piece's language; the transcript follows the marker and never carries the
+/// tag, so this is the only place the verdict exists.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Verdict {
+    /// The name the model wrote — `English`, `Russian` — which is what two pieces' verdicts
+    /// are compared by. A name written with several tokens still compares as the one name.
+    pub name: String,
+    /// The ids the tag was written with, the text marker excluded.
+    pub(crate) ids: Vec<usize>,
+}
+
+impl Verdict {
+    /// What a second reading of a piece is prefilled with: the tag the model itself wrote,
+    /// closed by the text marker — `language <name><asr_text>`. The model's own spelling,
+    /// so a name this crate could not encode is still declared exactly.
+    pub fn declaration(&self) -> Vec<usize> {
+        let mut ids = self.ids.clone();
+        ids.push(ASR_TEXT);
+        ids
+    }
+}
+
+/// The name a decoded `language <name>` tag names: `language English` answers `English`,
+/// `language None` answers nothing (the model heard no language), and text that is not the
+/// tag — `languages: English`, or a name with no tag in front of it — answers nothing either.
+fn name_of(tag: &str) -> Option<&str> {
+    let rest = tag.trim().strip_prefix("language")?;
+    // The word, then whitespace, then the name: a longer word that merely starts the same
+    // way is not this tag.
+    if !rest.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    let name = rest.trim();
+    (!name.is_empty() && !name.eq_ignore_ascii_case(NO_LANGUAGE)).then_some(name)
+}
+
+/// One piece's verdict from the tag ids its answer was written with, or `None` when those
+/// ids are not a tag this crate can read.
+fn tag_of(decoder: &Decoder, ids: &[usize]) -> Option<Verdict> {
+    let name = name_of(&decoder.decode(ids))?.to_string();
+    Some(Verdict {
+        name,
+        ids: ids.to_vec(),
+    })
+}
 
 /// The ASR config's `eos_token_id` is 151645; 151643 is the vocabulary's
 /// `<|endoftext|>`, not a second config EOS. The path stops on either.
@@ -76,9 +129,11 @@ pub fn is_asr_eos(id: usize) -> bool {
 }
 
 /// The prompt's length in rows for a piece of `tokens` audio rows: [`ASR_HEAD_IDS`],
-/// [`ASR_TEXT_IDS`], the piece's own rows and [`ASR_TAIL_IDS`].
-fn prompt_len(tokens: usize) -> usize {
-    ASR_HEAD_IDS.len() + ASR_TEXT_IDS.len() + tokens + ASR_TAIL_IDS.len()
+/// [`ASR_TEXT_IDS`], the piece's own rows, [`ASR_TAIL_IDS`] and — for a piece read again
+/// with the recording's language declared — the `declared` tag ids after the assistant's
+/// turn opener.
+fn prompt_len(tokens: usize, declared: usize) -> usize {
+    ASR_HEAD_IDS.len() + ASR_TEXT_IDS.len() + tokens + ASR_TAIL_IDS.len() + declared
 }
 
 /// The front end's three graphs for one frame count: mel, encoder and projector.
@@ -282,8 +337,10 @@ enum RungFront {
 /// The capacity every rung's decode graph is compiled at: the longest rung's prompt rows —
 /// 3 head + 6 text + 768/8 = 96 audio + 6 tail = 111 — plus the most tokens a chunk of the
 /// longest piece may generate ([`crate::transcribe::CHUNK_TOKENS_PER_S`] over the 7.5 s a
-/// cut can leave = 76). 187 at the worst, rounded up to the next multiple of eight. A walk
-/// that outgrows it grows its own graph, as any clip does.
+/// cut can leave = 76). 187 at the worst, rounded up to the next multiple of eight. A piece
+/// read again with the recording's language declared adds that tag's ids to its prompt
+/// (three for a one-token name), and a walk that outgrows the capacity grows its own graph,
+/// as any clip does.
 pub const RUNG_CAPACITY: usize = 192;
 
 impl Rung {
@@ -314,7 +371,7 @@ impl Rung {
         }
         let prefill = Arc::new(Mutex::new(prefill_graph(
             &self.pair,
-            prompt_len(self.tokens),
+            prompt_len(self.tokens, 0),
         )?));
         *guard = Some(Arc::clone(&prefill));
         Ok(prefill)
@@ -867,6 +924,10 @@ pub struct Walk {
     pub truncated: bool,
     /// The pieces' readings with a space between.
     pub text: String,
+    /// The language the answer named — the `language <name>` tag in front of its text marker
+    /// — `None` when it named none. A verdict is a piece's: a reading of several pieces
+    /// keeps none, and the pieces' own are what the recording's language is decided from.
+    pub language: Option<Verdict>,
     /// One piece's answer as floats — its ids, then `next`, its EOS flag and the cache rows
     /// written — concatenated over the pieces: what the answer digest is taken over
     /// ([`crate::report::digest`]).
@@ -902,6 +963,7 @@ impl Walk {
             next: ASR_EOS,
             truncated: false,
             text: String::new(),
+            language: None,
             values: Vec::new(),
             build_ms: 0.0,
             front_ms: 0.0,
@@ -929,30 +991,43 @@ impl Walk {
         read.text = readings.join(" ");
         (read, answers)
     }
+
+    /// Add `other`'s cost to this reading's: the build, the front end, the prompt prefill and
+    /// one entry per generated step. A piece read twice is one reading priced by both passes,
+    /// so the sums a caller reports stay the call's whole work.
+    pub(crate) fn join(&mut self, other: &Walk) {
+        self.build_ms += other.build_ms;
+        self.front_ms += other.front_ms;
+        self.prefill_ms += other.prefill_ms;
+        self.decode_times.extend(other.decode_times.iter().copied());
+    }
 }
 
 /// One piece's answer from its generated ids and the token that stopped it: whether it ran out
-/// of its budget, its transcript, and the digest values the answer is taken over — the ids, the
-/// stopping token, its EOS flag and the cache rows written. Shared by the one-row decode and a
-/// lane's reading, so the pinned witness is built in one place.
+/// of its budget, its transcript, the language it named, and the digest values the answer is
+/// taken over — the ids, the stopping token, its EOS flag and the cache rows written. Shared by
+/// the one-row decode and a lane's reading, so the pinned witness is built in one place.
 fn answer(
     decoder: &Decoder,
     generated: &[usize],
     next: usize,
     budget: usize,
     written: usize,
-) -> (bool, String, Vec<f32>) {
+) -> (bool, String, Option<Verdict>, Vec<f32>) {
     let finished = is_asr_eos(next);
     let truncated = !finished && generated.len() >= budget;
-    let text = match generated.iter().position(|&id| id == ASR_TEXT) {
-        Some(at) => decoder.decode(&generated[at + 1..]),
-        None => decoder.decode(generated),
+    let (text, language) = match generated.iter().position(|&id| id == ASR_TEXT) {
+        Some(at) => (
+            decoder.decode(&generated[at + 1..]),
+            tag_of(decoder, &generated[..at]),
+        ),
+        None => (decoder.decode(generated), None),
     };
     let mut values: Vec<f32> = generated.iter().map(|&v| v as f32).collect();
     values.push(next as f32);
     values.push(if finished { 1.0 } else { 0.0 });
     values.push(written as f32);
-    (truncated, text, values)
+    (truncated, text, language, values)
 }
 
 /// A decode graph more than one chunk runs on, with the lock a walk holds while it uses
@@ -1021,6 +1096,10 @@ pub(crate) struct Clip<'a> {
     tokens: usize,
     hkv: usize,
     capacity: usize,
+    /// The ids a declared reading prefills in front of its text marker — the recording's
+    /// language, `language <name><asr_text>` — and empty for a reading that declares
+    /// nothing, which is every reading of the first pass.
+    declaration: Vec<usize>,
     /// `false` for a one-shot clip: the front end goes as soon as it has run.
     reuse_front: bool,
     /// The build the next `run` reports: the construction price, then any graph a
@@ -1056,7 +1135,7 @@ impl<'a> Clip<'a> {
     /// it once it has run rather than hold a third graph whose upload carries the
     /// body.
     pub(crate) fn build(pair: &Arc<Pair>, decoder: &'a Decoder, frames: usize) -> Result<Self> {
-        Self::new(pair, decoder, frames, true)
+        Self::new(pair, decoder, frames, true, Vec::new())
     }
 
     /// The clip an input that fits one piece is read on ([`recognise`]): [`Clip::build`]'s
@@ -1065,7 +1144,7 @@ impl<'a> Clip<'a> {
     /// clip rebuilds the front end, so a caller with several chunks uses
     /// [`Clip::build`] instead.
     pub(crate) fn once(pair: &Arc<Pair>, decoder: &'a Decoder, frames: usize) -> Result<Self> {
-        Self::new(pair, decoder, frames, false)
+        Self::new(pair, decoder, frames, false, Vec::new())
     }
 
     /// A chunk of a **rung** of the transcription ladder: the rung is built by this call and
@@ -1101,9 +1180,36 @@ impl<'a> Clip<'a> {
             tokens,
             hkv,
             capacity: RUNG_CAPACITY,
+            declaration: Vec::new(),
             reuse_front: true,
             owed_ms,
         })
+    }
+
+    /// A piece read again with the recording's language declared: `declaration` — the
+    /// recogniser's own `language <name>` ids, closed by the text marker — is prefilled in
+    /// front of the answer, so the model writes the piece in that language instead of
+    /// choosing one for it. A declaration is an instruction, not a hint: the model writes in
+    /// the language it is told, translating audio that is in another, so the caller may only
+    /// declare the language most of the recording already agreed on. It holds its own front
+    /// end and runs the pair's decode graph, so a second pass costs a front end, a
+    /// prompt-length prefill compiled per piece (as [`Clip::build`]'s is) and no new decode
+    /// graph.
+    pub(crate) fn declaring(
+        pair: &Arc<Pair>,
+        decoder: &'a Decoder,
+        frames: usize,
+        declaration: &[usize],
+    ) -> Result<Self> {
+        let mut clip = Self::new(pair, decoder, frames, true, declaration.to_vec())?;
+        // The pair's decode graph is the rung's, so a declared prompt that fits under it costs
+        // no decode graph at all; one that does not — a name the model wrote in many tokens —
+        // keeps the clip's own capacity and grows a graph of its own, as any clip does.
+        if prompt_len(clip.tokens, clip.declaration.len()) < RUNG_CAPACITY {
+            clip.capacity = RUNG_CAPACITY;
+            clip.decode = Some(shared_decode(pair)?);
+        }
+        Ok(clip)
     }
 
     fn new(
@@ -1111,11 +1217,12 @@ impl<'a> Clip<'a> {
         decoder: &'a Decoder,
         frames: usize,
         reuse_front: bool,
+        declaration: Vec<usize>,
     ) -> Result<Self> {
         let tokens = graphs::asr_tokens(frames);
         let cfg = pair.body.config().clone();
         let hkv = cfg.kv_heads * cfg.head_dim;
-        let prompt_rows = prompt_len(tokens);
+        let prompt_rows = prompt_len(tokens, declaration.len());
         // The compiled capacity starts one bucket above the prompt and grows only as
         // the walk fills it; a capacity fixed at the token budget would make every
         // step's attention read thousands of masked rows.
@@ -1133,16 +1240,18 @@ impl<'a> Clip<'a> {
             tokens,
             hkv,
             capacity,
+            declaration,
             reuse_front,
             owed_ms: build_ms,
         })
     }
 
     /// One chunk of 16 kHz mono audio: exactly `frames * graphs::MEL_HOP` samples (the
-    /// caller truncates or pads before calling). The prompt declares no language: the
-    /// recogniser writes its own `language <name> <asr_text>` tag and the transcript
-    /// follows it, so the answer's language is the audio's and the tag never reaches a
-    /// transcript — everything up to [`ASR_TEXT`] is stripped.
+    /// caller truncates or pads before calling). A reading of the first pass declares no
+    /// language: the recogniser writes its own `language <name> <asr_text>` tag and the
+    /// transcript follows it, so the answer's language is the audio's and the tag never
+    /// reaches a transcript — everything up to [`ASR_TEXT`] is stripped. A **declared**
+    /// reading ([`Clip::declaring`]) prefills that tag instead.
     pub(crate) fn run(&mut self, mut audio: Vec<f32>) -> Result<Walk> {
         audio.truncate(self.frames * graphs::MEL_HOP);
         self.run_group(vec![(audio, ASR_MAX_NEW)])?
@@ -1247,7 +1356,7 @@ impl<'a> Clip<'a> {
         let vocab = match cfg.head {
             Head::Separate { vocab, .. } | Head::Tied { vocab, .. } => vocab,
         };
-        let prompt_rows = prompt_len(self.tokens);
+        let prompt_rows = prompt_len(self.tokens, self.declaration.len());
         let mut build_ms = std::mem::take(&mut self.owed_ms);
 
         // The prompt: the tokenizer's real rows, with the thirteen audio rows
@@ -1265,6 +1374,13 @@ impl<'a> Clip<'a> {
                 ASR_HEAD_IDS.len() + ASR_TEXT_IDS.len() + self.tokens + i,
                 *id,
             ));
+        }
+        // A declared reading's tag sits after the assistant's turn opener, where the model
+        // writes its own: `language <name><asr_text>` is the tag plus the marker, and the
+        // transcript follows in the language it names.
+        let tag_at = prompt_len(self.tokens, 0);
+        for (i, id) in self.declaration.iter().enumerate() {
+            text_ids.push((tag_at + i, *id));
         }
         let picks: Vec<(usize, usize)> = text_ids.iter().map(|(_, id)| (0, *id)).collect();
         let rows = self
@@ -1517,7 +1633,8 @@ impl<'a> Clip<'a> {
                 capacity = cap;
             }
         }
-        let (truncated, text, values) = answer(self.decoder, &generated, next, max_new, written);
+        let (truncated, text, language, values) =
+            answer(self.decoder, &generated, next, max_new, written);
         self.capacity = capacity;
         self.decode = Some(decode);
         Ok(Walk {
@@ -1528,6 +1645,7 @@ impl<'a> Clip<'a> {
             next,
             truncated,
             text,
+            language,
             values,
             build_ms,
             front_ms,
@@ -1852,7 +1970,7 @@ impl Lanes {
     /// taken over — the same figures the one-row path would have produced.
     fn reading(&mut self, decoder: &Decoder, frames: usize, lane: Lane) -> Walk {
         let start = lane.start;
-        let (truncated, text, values) = answer(
+        let (truncated, text, language, values) = answer(
             decoder,
             &start.generated,
             start.next,
@@ -1868,6 +1986,7 @@ impl Lanes {
             next: start.next,
             truncated,
             text,
+            language,
             values,
             build_ms,
             front_ms: lane.front_ms,
@@ -2019,6 +2138,10 @@ mod tests {
             next,
             truncated,
             text: String::new(),
+            language: Some(Verdict {
+                name: "English".to_string(),
+                ids: vec![11528, 6364],
+            }),
             values: vec![next as f32],
             build_ms: 10.0,
             front_ms: 2.0,
@@ -2048,9 +2171,51 @@ mod tests {
         assert_eq!(read.next, 11, "the last piece's");
         assert!(read.truncated, "one piece ran out");
         assert_eq!(read.text, "first third", "the refused piece says nothing");
+        assert_eq!(
+            read.language, None,
+            "a verdict is a piece's, not a reading's"
+        );
         assert_eq!(read.generated, [7, 9, 11]);
         assert_eq!(read.values.len(), 3);
         assert_eq!(read.decode_times.len(), 3);
+    }
+
+    /// A verdict is read off the tag the model writes and nothing else: the name after
+    /// `language`, never the marker, never `None` (the model saying it heard no language),
+    /// and never a piece of text that is not the tag.
+    #[test]
+    fn a_verdict_is_the_name_the_tag_names() {
+        assert_eq!(name_of("language English"), Some("English"));
+        assert_eq!(name_of(" language Russian "), Some("Russian"));
+        assert_eq!(name_of("language  Russian"), Some("Russian"));
+        assert_eq!(
+            name_of("language None"),
+            None,
+            "no language is not a language"
+        );
+        assert_eq!(
+            name_of("language none"),
+            None,
+            "in whatever case it is written"
+        );
+        assert_eq!(name_of("language"), None, "the tag with no name");
+        assert_eq!(name_of("language "), None);
+        assert_eq!(name_of("English"), None, "the name alone is not the tag");
+        assert_eq!(
+            name_of("languages: English"),
+            None,
+            "nor a word that starts alike"
+        );
+        assert_eq!(name_of(""), None);
+        assert_eq!(
+            Verdict {
+                name: "Russian".to_string(),
+                ids: vec![11528, 8522],
+            }
+            .declaration(),
+            [11528, 8522, ASR_TEXT],
+            "a declaration is the model's own tag, closed by the marker"
+        );
     }
 
     /// A grouped pass must compute what the single-window pass computes: the
