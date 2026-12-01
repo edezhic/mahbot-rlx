@@ -29,7 +29,7 @@
 use mahbot_inference::ced::{CED_MODEL, Tagger};
 use mahbot_inference::loader::Role;
 use mahbot_inference::synth::{SAMPLE_RATE, Synthesis};
-use mahbot_inference::transcribe::{self, Transcriber};
+use mahbot_inference::transcribe::Transcriber;
 use mahbot_inference::{host, listen, reference, report, stand};
 
 mod support;
@@ -41,23 +41,21 @@ const ROW_SECONDS: usize = 30;
 ///
 /// A handful is what a sigmoid head does at the top of a clear class; the defect this
 /// check holds against — a half weight read as f32 lanes — put *hundreds* there, every
-/// column saturated at exactly 1.0, and the label a region took from them withheld its
-/// text from the recogniser. The pinned recording's middle window reads **0 of 527** on
-/// this machine's processor, so the bound is not near the reading.
+/// column saturated at exactly 1.0. The pinned recording's middle window reads **0 of 527**
+/// on this machine's processor, so the bound is not near the reading.
 const MAX_SATURATED: usize = 8;
 
 /// **The tagger on the processor.** Every other harness here pins the graphics device, so the
 /// product's tagger had only ever been read there — which is how a 527-way head saturating at
-/// exactly 1.0 reached a record, withholding most of the speech from the recogniser, with
-/// nothing on the processor to compare it against.
+/// exactly 1.0 reached a record, with nothing on the processor to compare it against.
 ///
-/// On the thirty seconds the stand's recognition row reads: every window's label is one the
-/// product counts as word-bearing (its own [`transcribe::bears_words`], not a copy of the rule),
-/// and no more than a handful of the 527 columns are saturated. *Which* class leads is the
-/// reference model's arithmetic and is printed rather than asserted — CED's AudioSet columns
-/// overlap heavily, the same reason `ced_tagger.rs` asks for a voice among the top five rather
-/// than for one particular column. On this machine's processor all five windows read `Speech`,
-/// the middle one at 0.7633.
+/// On the thirty seconds the stand's recognition row reads: `Speech` is among the middle window's
+/// five best columns, and no more than a handful of the 527 columns are saturated. The label is
+/// what a region that comes back without text is described by, so it is the reader's answer
+/// rather than a detail of the harness. *Which* class leads is the reference model's arithmetic
+/// and is printed rather than asserted — CED's AudioSet columns overlap heavily, the same reason
+/// `ced_tagger.rs` asks for a voice among the top five rather than for one particular column.
+/// On this machine's processor all five windows read `Speech`, the middle one at 0.7633.
 ///
 /// **What it does not establish.** Nothing about the graphics device — the other checks here are
 /// its; and nothing about another CED checkpoint or another recording.
@@ -98,19 +96,9 @@ fn the_processor_tagger_reads_the_recording_as_speech() {
         .iter()
         .map(|tag| tagger.labels()[tag.index].as_str())
         .collect();
-    let speech = labels
-        .iter()
-        .filter(|label| transcribe::bears_words(label))
-        .count();
     println!(
-        "processor tagger windows={} labels={:?} speech_windows={speech}",
+        "processor tagger windows={} labels={:?}",
         tags.len(),
-        labels
-    );
-    assert!(
-        speech > 0,
-        "no window of {} says the audio can hold words: {:?}",
-        stand::RECOGNITION_RECORDING,
         labels
     );
 
@@ -141,11 +129,19 @@ fn the_processor_tagger_reads_the_recording_as_speech() {
         "processor tagger top1={best} score={:.4} saturated={saturated}/527",
         top.1
     );
+    // `Speech` among the five best columns, not leading: which speech class wins is the
+    // reference model's arithmetic (CED's 527 columns overlap).
+    let speech = tagger
+        .labels()
+        .iter()
+        .position(|label| label == "Speech")
+        .expect("the pinned head's 527 columns include `Speech`");
+    let score = probabilities[speech];
+    let rank = probabilities.iter().filter(|p| **p > score).count();
     assert!(
-        transcribe::bears_words(best),
-        "the middle window's best label is `{best}` at {:.4}, which the product does not count as \
-         word-bearing: the 527-way head is not reading the recording as the speech it is",
-        top.1
+        rank < 5,
+        "`Speech` is only the {rank}th best column of the middle window at {score:.4}: the \
+         527-way head is not reading the recording as the speech it is"
     );
     assert!(
         saturated <= MAX_SATURATED,
@@ -156,8 +152,7 @@ fn the_processor_tagger_reads_the_recording_as_speech() {
 
 /// **Recognition on the processor.** The product's own transcription call, on the same thirty
 /// seconds: the regions tile the input and some of them carry words. It is the reading a user
-/// gets, not a layer of it — and the one the tagger's labels gate, which is why the check above
-/// comes first in a session that has to explain a short transcript.
+/// gets, not a layer of it.
 ///
 /// **What it does not establish.** Nothing about the graphics device's answer: the processor's
 /// numerics are its own, so the region and sample counts are comparable and the bytes are not.

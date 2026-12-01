@@ -122,7 +122,7 @@ fn mask_of(audio: &[f32]) -> Vec<bool> {
 }
 
 /// A span of the analysed input, in samples.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Span {
     start: usize,
     end: usize,
@@ -697,12 +697,12 @@ impl Transcriber {
         let audio16: &[f32] = &audio16;
 
         // The tagger's log-mel and its windows, once each, over the whole input: one
-        // mel for every label lookup below, and the windows every lookup reads. It
-        // runs before the plan because the plan asks it which merged spans can hold
-        // words at all. A signal no longer than one detector hop is shorter than the
-        // tagger's own reflect pad, so its copy is extended with silence — which
-        // moves no boundary and no transcript — because a region that short still
-        // has to come back labelled.
+        // mel for every label lookup below, and the windows every lookup reads. What
+        // the audio holds is the recogniser's to answer; the label only describes a
+        // region that came back without text. A signal no longer than one detector
+        // hop is shorter than the tagger's own reflect pad, so its copy is extended
+        // with silence — which moves no boundary and no transcript — because a region
+        // that short still has to come back labelled.
         let extended;
         let signal: &[f32] = if audio16.len() <= vad::HOP_LENGTH {
             extended = pad_to(audio16, vad::HOP_LENGTH + self.tagger.samples_per_frame());
@@ -764,31 +764,10 @@ impl Transcriber {
         })?;
         let tagger_ms = t_tag.ms();
 
-        // Where the speech is, how it is cut, and how the cuts tile the input.
+        // Where the speech is, how it is cut, and how the cuts tile the input. The detector
+        // alone decides what is read: every span it marks is cut and sent.
         let t_plan = report::Stopwatch::start();
-        let mut spans = Vec::new();
-        // One label per surviving span, asked once: it decides whether the span can
-        // hold words at all, and it is the label of every region that is the span
-        // uncut.
-        let mut span_labels: BTreeMap<Span, Option<String>> = BTreeMap::new();
-        let window = self.tagger.window_frames() * self.tagger.samples_per_frame();
-        for span in speech_spans(&mask, audio16.len()) {
-            let label = region_label(&self.tagger, &tags, span);
-            // A merged span the tagger calls non-speech is not presented to the
-            // recogniser: its audio becomes a region's label instead of a pass that can
-            // only invent words.
-            if !removable(
-                self.tagger.labels(),
-                window,
-                self.tagger.samples_per_frame(),
-                &tags,
-                span,
-            ) {
-                span_labels.insert(span, label);
-                spans.push(span);
-            }
-        }
-        let chunk_list: Vec<Span> = spans
+        let chunk_list: Vec<Span> = speech_spans(&mask, audio16.len())
             .into_iter()
             .flat_map(|span| cut(span, audio16))
             .collect();
@@ -858,14 +837,11 @@ impl Transcriber {
             let text = chunk
                 .map(|index| answers[index].clone())
                 .unwrap_or_default();
-            // A region with no transcript says what it is: the tagger's label for the span
-            // it is part of, asked for this region only when the span is not the region. A
-            // region that was read carries no label — there is nothing to explain.
+            // A region with no transcript says what it is: the tagger's label over its
+            // own extent. A region that was read carries no label — there is nothing to
+            // explain.
             let label = if text.is_none() {
-                match span_labels.get(span) {
-                    Some(label) => label.clone(),
-                    None => region_label(&self.tagger, &tags, *span),
-                }
+                region_label(&self.tagger, &tags, *span)
             } else {
                 None
             };
@@ -983,7 +959,7 @@ impl Transcriber {
 /// sees more than [`CUT_SECONDS`] plus the cut's search window. It is the cut and the
 /// guards of the product's plan; what it does not have is the two front ends — the
 /// detector's speech spans, which is why the pieces divide the input rather than the
-/// speech, and the tagger's labels, which are why no piece is withheld.
+/// speech, and the tagger, which is why no region carries a label.
 ///
 /// A cut input's words are kept only when the guards stand behind them ([`guard`], and a
 /// walk that ran out of its own budget is not a reading either); a piece they refuse
@@ -1484,26 +1460,6 @@ fn span_seconds(span: Span) -> f64 {
     (span.end - span.start) as f64 / f64::from(RATE)
 }
 
-/// Whether a span may be removed from the recogniser's input rather than transcribed.
-///
-/// Only when the tagger has seen it more than once, and only when **no** window over it
-/// names a label that can carry words ([`bears_words`]) — one such window keeps the
-/// whole span, whatever the span's aggregate label says. A span shorter than a tagger
-/// window is judged by a single window, itself padded and so out of distribution: a
-/// three-second excerpt of a pop song came back labelled `Meow` and lost its transcript
-/// that way, and a guess of that weight may not take audio away from the recogniser.
-fn removable(labels: &[String], window: usize, per_frame: usize, tags: &[Tag], span: Span) -> bool {
-    if per_frame == 0 || span.end.saturating_sub(span.start) < window {
-        return false;
-    }
-    let (from, to) = (span.start / per_frame, span.end / per_frame);
-    !tags
-        .iter()
-        .filter(|tag| tag.end > from && tag.start < to)
-        .filter_map(|tag| labels.get(tag.index))
-        .any(|label| bears_words(label))
-}
-
 /// The words at the head of `text` that `previous` already ended with: two adjacent
 /// regions that end and begin with the same words carry one of them twice. Whole words,
 /// the longest overlap up to `OVERLAP_WORDS`, compared without case or punctuation.
@@ -1523,98 +1479,6 @@ pub fn overlap_words(previous: &str, text: &str) -> usize {
             })
         })
         .unwrap_or(0)
-}
-
-/// The tagger's labels that say the audio there is *speech or singing*. With
-/// `MUSIC_LABELS` these are the classes a region may hold words in (`bears_words`).
-pub const SPEECH_LABELS: &[&str] = &[
-    "Speech",
-    "Male speech, man speaking",
-    "Female speech, woman speaking",
-    "Child speech, kid speaking",
-    "Conversation",
-    "Narration, monologue",
-    "Babbling",
-    "Children shouting",
-    "Whispering",
-    "Speech synthesizer",
-    "Hubbub, speech noise, speech babble",
-    "Singing",
-    "Choir",
-    "Yodeling",
-    "Chant",
-    "Mantra",
-    "Male singing",
-    "Female singing",
-    "Child singing",
-    "Synthetic singing",
-    "Rapping",
-    "Humming",
-    "Vocal music",
-    "A capella",
-    "Song",
-    "Lullaby",
-];
-
-/// The word-bearing music classes the song rule offers to the recogniser: a music class
-/// may hold words but never speaks them ([`bears_words`] takes both families).
-const MUSIC_LABELS: &[&str] = &[
-    "Ambient music",
-    "Angry music",
-    "Background music",
-    "Carnatic music",
-    "Christian music",
-    "Christmas music",
-    "Classical music",
-    "Dance music",
-    "Electronic dance music",
-    "Electronic music",
-    "Exciting music",
-    "Folk music",
-    "Funny music",
-    "Gospel music",
-    "Happy music",
-    "Hip hop music",
-    "House music",
-    "Independent music",
-    "Jingle (music)",
-    "Middle Eastern music",
-    "Music",
-    "Music for children",
-    "Music of Africa",
-    "Music of Asia",
-    "Music of Bollywood",
-    "Music of Latin America",
-    "Musical instrument",
-    "New-age music",
-    "Pop music",
-    "Rock music",
-    "Sad music",
-    "Salsa music",
-    "Scary music",
-    "Soul music",
-    "Soundtrack music",
-    "Swing music",
-    "Tender music",
-    "Theme music",
-    "Traditional music",
-    "Trance music",
-    "Video game music",
-    "Wedding music",
-];
-
-/// Whether a tagger label says the audio there can hold words: a speech or singing class
-/// ([`SPEECH_LABELS`]) or one of the word-bearing music ones (`MUSIC_LABELS` beside it),
-/// matched on the name the file carries. Public, though hidden from the docs, because a check
-/// of the tagger's answer has to ask the product's own rule rather than a copy of it — a copy
-/// drifts, and this one decides whether a region's audio is withheld from the recogniser.
-#[doc(hidden)]
-pub fn bears_words(label: &str) -> bool {
-    let name = label.trim();
-    SPEECH_LABELS
-        .iter()
-        .chain(MUSIC_LABELS)
-        .any(|class| name.eq_ignore_ascii_case(class))
 }
 
 /// The tagger's label for a region: the windows overlapping it, weighted by how
@@ -2125,45 +1989,6 @@ mod tests {
         );
     }
 
-    /// A span is removed from the recogniser's input only when the tagger has seen it
-    /// more than once *and* no window over it names a label that can carry words: one
-    /// window's guess — a three-second song excerpt labelled `Meow` — may not take a
-    /// transcript away, and one word-bearing window keeps a longer span whatever its
-    /// aggregate label says.
-    #[test]
-    fn only_a_span_the_tagger_saw_twice_and_never_called_words_is_removed() {
-        let labels = ["Music".to_string(), "Meow".to_string(), "Bird".to_string()];
-        let per_frame = 160; // samples in one mel frame: 100 frames a second
-        let window = 1_000 * per_frame; // ten seconds, the tagger's own window
-        let at = |start: usize, end: usize, index: usize| Tag {
-            start,
-            end,
-            index,
-            score: 0.5,
-        };
-        let tags = [
-            at(0, 1_000, 2),     // Bird over the first ten seconds
-            at(500, 1_500, 2),   // Bird again, overlapping it
-            at(1_500, 2_500, 0), // Music from the fifteenth second
-        ];
-        let span = |from_s: usize, to_s: usize| Span {
-            start: from_s * 16_000,
-            end: to_s * 16_000,
-        };
-        assert!(
-            !removable(&labels, window, per_frame, &tags, span(1, 4)),
-            "a three-second span is one window's guess, whatever that window says"
-        );
-        assert!(
-            !removable(&labels, window, per_frame, &tags, span(0, 30)),
-            "one window naming music keeps the whole span offered to the recogniser"
-        );
-        assert!(
-            removable(&labels, window, per_frame, &tags, span(0, 15)),
-            "fifteen seconds of windows that never name words is a span the tagger can remove"
-        );
-    }
-
     /// The seam rule: two adjacent text regions that end and begin with the same whole
     /// words carry one of them twice.
     #[test]
@@ -2277,56 +2102,6 @@ mod tests {
                 Some(1) => assert!(span.start == 4 * RATE as usize),
                 _ => assert!(span.end > 5 * RATE as usize, "the tail is background"),
             }
-        }
-    }
-
-    /// A merged span the tagger calls non-speech is not presented to the recogniser
-    /// as speech; the labels that mean words are.
-    #[test]
-    fn a_label_that_cannot_hold_words_is_not_sent_to_the_recogniser() {
-        for label in [
-            "Speech",
-            "Male speech, man speaking",
-            "Conversation",
-            "Narration, monologue",
-            "Whispering",
-            "Singing",
-            "Synthetic singing",
-            "Choir",
-            "Rapping",
-            "Vocal music",
-            "A capella",
-            "Song",
-            "Lullaby",
-            "Chant",
-        ] {
-            assert!(bears_words(label), "{label} can hold words");
-        }
-        // Music and singing are offered even when no word comes out of them: the
-        // recogniser and the guards decide, and an instrumental clip produces no text.
-        for label in [
-            "Music",
-            "Musical instrument",
-            "Classical music",
-            "Pop music",
-            "Background music",
-            "Speech synthesizer",
-        ] {
-            assert!(bears_words(label), "{label} can carry words");
-        }
-        // What cannot hold a word is cleared before the recogniser sees it.
-        for label in [
-            "Silence",
-            "Noise",
-            "Bird",
-            "Train",
-            "Walk, footsteps",
-            "Animal",
-            "Whale vocalization",
-            "Singing bowl",
-            "Mains hum",
-        ] {
-            assert!(!bears_words(label), "{label} cannot");
         }
     }
 

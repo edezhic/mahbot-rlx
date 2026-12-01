@@ -2,15 +2,15 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The music pool: the ground truth the song rule is tested against.
+//! The music pool: the ground truth the music check is tested against.
 //!
 //! It lives here rather than in `transcribe` because it is a product check's
 //! input, not the product's: the surface a caller transcribes with opens any
 //! audio it is given, and nothing it does depends on this listing. The split is
 //! the truth —
 //! `instrumental/` holds music with no words (a transcript over any of it is the
-//! defect this pool exists to catch) and `vocal/` holds singing, which the song
-//! rule transcribes only where the words come out.
+//! defect this pool exists to catch) and `vocal/` holds singing, which the
+//! product transcribes only where the words come out.
 //!
 //! One table, not three: [`CLIPS`] carries each clip's path, hash, size and
 //! source, so a renamed file cannot leave the check's provenance and the rule

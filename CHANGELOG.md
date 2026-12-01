@@ -120,6 +120,18 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   line upstream owns — and `scripts/fork-rename.py --check` fails if a sync
   takes upstream's `default` back.
 
+### Removed
+
+- `mahbot-inference` no longer withholds audio from the recogniser on the CED
+  tagger's opinion. A span the voice-activity detector calls speech is cut and
+  read whatever the classifier's top class says; the tagger stays as the labeller
+  of regions that come back without text. Measured over the pinned material it
+  withheld nothing on speech and nothing from the music pool — every span it
+  withheld was noise, and each decoded to the recogniser's own "no language"
+  answer and an immediate stop with the gate off, so no transcript moves. What it
+  could do was erase 64–85 % of a recording when the 527-way head saturated (an
+  f16 weight fault this tree has already had).
+
 ### Fixed
 
 - `rlx_fdm::mir_opt::set_grad_q_param` now reaches the graph it sets. `fdm_dq`
