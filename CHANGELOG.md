@@ -25,6 +25,13 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Changed
 
+- **The declared minimum is 1.99.1**, the compiler `rust-toolchain.toml` already pins:
+  `rust-version` in the workspace manifest — inherited by every member — now states the
+  pin instead of 1.89, and `just check-toolchain` refuses a tree where the two disagree.
+  Clippy reads the declaration as its MSRV, so the old floor was also the oldest std
+  surface any crate here could use. Outside this tree a published `mahbot-*` crate now
+  hard-errors on a toolchain below 1.99.1; nothing in the tree changes behaviour.
+
 - Transcription's piece aim is **5 s**, not 7, and the cut searches a half second either side
   of a piece's even share instead of only back from it. The aim is **the most a piece's share
   may be**: a stretch of speech longer than it is divided into the fewest equal pieces that

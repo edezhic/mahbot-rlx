@@ -20,7 +20,7 @@ use crate::Contract;
 use std::f64::consts::{E, PI};
 
 /// `constants::euler<double>()`.
-const EULER: f64 = 0.577215664901532860606512090082402431;
+const EULER: f64 = std::f64::consts::EULER_GAMMA;
 
 /// `unchecked_factorial<double>(i)`.
 #[inline]

@@ -103,8 +103,8 @@ impl Default for PowellConfig {
 
 /// 1/φ² ≈ 0.381966 — the section-search interior split.
 const SECTION: f64 = 0.381_966_011_250_105_2;
-/// φ ≈ 1.618034 — the bracket expansion factor.
-const EXPAND: f64 = 1.618_033_988_749_895;
+/// The bracket expansion factor, φ.
+const EXPAND: f64 = std::f64::consts::GOLDEN_RATIO;
 /// Guards the relative tolerance against a minimum that sits at zero.
 const ZEPS: f64 = 1e-12;
 

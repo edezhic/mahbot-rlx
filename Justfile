@@ -1372,7 +1372,7 @@ run-verbose CMD:
 # Cargo.toml is the list).
 # `ci-workspace` is the whole-set gate, run once per upstream sync (see
 # `docs/fork-sync.md`).
-ci: build check-product-set test fmt-check lint check-fork-layers check-rlx-env-vars check-example-names check-doc-links check-license-headers check-wgsl-uniform check-op-coverage check-corpus test-third-order-cpu check-rustdoc-contour
+ci: build check-product-set test fmt-check lint check-fork-layers check-toolchain check-rlx-env-vars check-example-names check-doc-links check-license-headers check-wgsl-uniform check-op-coverage check-corpus test-third-order-cpu check-rustdoc-contour
 # Everything, once per upstream sync: the routine gate above plus every member
 # upstream ships — the Apple/NVIDIA/AMD/Intel/TPU/embedded backends and every
 # other member but the binding crates (`bindings_excl`). The binding block is
@@ -1414,6 +1414,11 @@ check-fork-layers:
     python3 scripts/fork-rename.py --selftest
     python3 scripts/fork-rename.py --check
     python3 scripts/fork-test-gating.py --check
+
+# The declared minimum is the pinned compiler; the script's docstring is the full
+# statement of what it checks and why.
+check-toolchain:
+    python3 scripts/check-toolchain.py
 
 # ROCm compile check + graph_devices parity (tests skip when HIP unavailable).
 #

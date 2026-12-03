@@ -5,8 +5,9 @@
 # `cargo +nightly` rows in `just check-apple` and `ios/build-xcframework.sh`
 # (all three need nightly's `-Zbuild-std`), and the asan profile in Cargo.toml.
 #
-# It is not the minimum: `rust-version` there is what a member may assume, and
-# it stays where it is — a floor selects nothing, this file names a compiler.
+# It is also the minimum: `rust-version` in Cargo.toml states this same number,
+# so what a member may assume is the compiler this file names. The two move
+# together, and `just check-toolchain` refuses a tree where they disagree.
 #
 # `clippy` and `rustfmt` are what the lint and format gates invoke, and a
 # minimal-profile install ships neither. No target is declared: the one

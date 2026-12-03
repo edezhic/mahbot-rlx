@@ -15,10 +15,15 @@ cd "$ROOT"
 # layer scripts is staged (see `docs/fork-sync.md` §2/§3). Cheap, and it is the
 # only thing that notices a sync that forgot to re-apply them. The round's own
 # selection (`product_set` in the Justfile) is not one of them.
-if git diff --cached --name-only | grep -qE '(^|/)Cargo\.toml$|^scripts/fork-'; then
+#
+# The declared minimum and the pinned compiler are one number, and a commit that
+# bumps either alone is the drift `just check-toolchain` catches — so the toolchain
+# file is in the trigger too.
+if git diff --cached --name-only | grep -qE '(^|/)Cargo\.toml$|^rust-toolchain\.toml$|^scripts/fork-'; then
   python3 scripts/fork-rename.py --selftest
   python3 scripts/fork-rename.py --check
   python3 scripts/fork-test-gating.py --check
+  python3 scripts/check-toolchain.py
 fi
 
 STAGED="$(git diff --cached --name-only --diff-filter=ACMR | grep -E '\.rs$' || true)"

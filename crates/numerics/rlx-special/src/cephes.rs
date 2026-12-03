@@ -25,7 +25,7 @@ const MAXLOG: f64 = 7.097827128933839730962063185871E2;
 const SQRT2PI: f64 = 2.506628274631000502415765284811045253007;
 const LOGPI: f64 = 1.144729885849400174143427351353058711647;
 const MAXGAM: f64 = 171.624376956302725;
-const SCIPY_EULER: f64 = 0.577215664901532860606512090082402431;
+const SCIPY_EULER: f64 = std::f64::consts::EULER_GAMMA;
 const MAXITER: u64 = 500;
 
 // ── polevl.h ──
@@ -432,7 +432,7 @@ fn gamma_small(x: f64, z: f64) -> f64 {
     if x == 0.0 {
         f64::NAN
     } else {
-        z / (0.5772156649015329f64.fmac(x, 1.0) * x)
+        z / (SCIPY_EULER.fmac(x, 1.0) * x)
     }
 }
 

@@ -13,8 +13,7 @@
 //! run-time feature probe (`gguf_matmul::aarch64_has_dotprod`) rather than a build flag.
 //! Each has an `into` form for a caller that already holds the lane set to add to.
 //!
-//! `SDOT` is written as `asm!` rather than through `vdotq_s32`: the intrinsic only
-//! reached stable in 1.98 and this crate's floor is 1.89.
+//! `SDOT` is written as `asm!` rather than through `vdotq_s32`.
 //!
 //! Worth 1.43x the widening form at a Q6_K head's width — 23.8 against 16.6 GB/s of
 //! packed weight per thread on a 4096-row weight (k = 2048, n = 4096), a shape that is
