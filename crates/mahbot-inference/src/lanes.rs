@@ -23,15 +23,14 @@
 //! batch, and the figure it would have paid is the reason. A row that forms no batch builds
 //! no graph and holds nothing.
 //!
-//! **Resting, not per call.** The graph is the pair's body's, not one call's, so it outlives
-//! the call that built it and is given back by `crate::release_process_memory` — that is the
-//! footprint the price is paid on. Freeing does not return the pages on this platform (the
-//! note on that function says so), so a per-call rebuild would measure the same footprint and
-//! pay the compile twice.
+//! **Held, not rebuilt per call.** The graph is the pair's body's, not one call's, so it
+//! outlives the call that built it and is given back by `crate::release_process_memory`.
+//! Freeing does not return the pages on this platform (the note on that function says so), so
+//! a per-call rebuild would measure the same footprint and pay the compile twice.
 //!
-//! Six lanes add `planes_mib`'s 253 MiB at the recognition capacity plus 23 MiB of the graph's
-//! own arena: 276 MiB, which the pinned recording's ~301 s of covered speech prices at
-//! 0.048 MiB/ms. `docs/batched-decode.md` carries the measured row, the whole footprint it
+//! Six lanes add `planes_mib`'s 211.3 MiB at the shipped capacity plus 14 MiB of the graph's
+//! own arena: 225.3 MiB, which the pinned recording's ~301 s of covered speech prices at
+//! 0.035 MiB/ms. `docs/batched-decode.md` carries the measured row, the whole footprint it
 //! costs and the takes they come from.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,19 +40,19 @@ use anyhow::{Result, bail};
 use crate::loader::Config;
 
 /// How many pieces one lane pass decodes: six — the count whose price the module doc states and
-/// the gate prices. Eight would add 337.6 MiB of planes: whether that clears the ceiling depends
-/// on the denominator used (0.042–0.048), but the step from six to eight alone prices at 0.056,
-/// so it is not built.
+/// the gate prices. Eight lanes would be 281.8 MiB of planes at the shipped capacity, and the
+/// step from six to eight prices inside the ceiling; it is not taken because the pass ratio was
+/// measured at six, so a different lane count is a re-measurement, not a knob.
 pub const LANES: usize = 6;
 
 /// The fewest live lanes a pass is still cheaper than running those pieces one at a time.
 ///
-/// A pass costs 3.43 one-row passes whatever it is handed — the packed multiply's
-/// row-grouped tile computes eight rows whether it is given one or six — so `n` lanes pay
-/// `PASS_RATIO / n` per token. That ratio is below one only from four lanes up: three lanes
-/// pay 1.14 per token and two 1.72, both worse than one at a time. A batch therefore never
-/// runs at fewer than this many live lanes, which is also why a row of one to three pieces
-/// never forms one.
+/// The gate prices every pass at 3.4 one-row passes whatever it is handed — the packed
+/// multiply's row-grouped tile computes eight rows whether it is given one or six — so `n`
+/// lanes pay `PASS_RATIO / n` per token. That ratio is below one only from four lanes up:
+/// three lanes pay 1.13 per token and two 1.70, both worse than one at a time. A batch
+/// therefore never runs at fewer than this many live lanes, which is also why a row of one to
+/// three pieces never forms one.
 pub const MIN_LANES: usize = 4;
 
 /// The price a lane batch may pay: added footprint MiB per millisecond of row removed. Above the
@@ -62,31 +61,31 @@ pub const MIN_LANES: usize = 4;
 pub const PRICE_CEILING: f64 = 0.05;
 
 /// The lane graph's own arena past the planes, MiB: the activations, the attention scratch and
-/// the head's `[lanes, vocab]` logits. Measured as the residual of two takes: the paired arms'
-/// resting graphics rose 261 MiB where the planes at their smaller capacity (181, not the
-/// product's 192) are 239 — 22 — and the record's long-row peak rose 266 where the planes are
-/// 253 — 13. This books 23, the larger residual rounded up, so the price errs high. A figure
-/// from a measurement, the same standing as [`PASS_RATIO`].
-const ARENA_MIB: f64 = 23.0;
+/// the head's `[lanes, vocab]` logits. Measured as the residual of two takes: the arms' peak
+/// graphics rose 224.5 MiB where the planes at the shipped capacity are 211.3 — 13 — and this
+/// books that, rounded up, because the peak is the column that carries the batch. The resting
+/// column rises only 100 MiB, under the planes themselves, so it is not the column this price is
+/// on.
+const ARENA_MIB: f64 = 14.0;
 
-/// A lane pass against a one-row pass, measured on this machine's graphics path: 3.3 at six
-/// lanes on the cost arm (2.95–3.01 at four), where a pass proportional to the lanes would be
-/// 6 — and 3.43 on the shipped route, which reads six planes and runs six attention passes
-/// where the arm reads one.
-///
-/// The shipped route's figure, so the price is the pessimistic end of the reading. Both are
-/// measured; `docs/batched-decode.md` has the arms.
-const PASS_RATIO: f64 = 3.43;
+/// A lane pass against a one-row pass, measured on this machine's graphics path at the shipped
+/// capacity: the shipped route reads 8.99 s of decode over 1 381 tokens against the one-row
+/// arm's 15.77 s — 0.570 of a one-row pass per token, or 3.42 passes a pass — where a pass
+/// proportional to the lanes would be 6. The rest is the six attention chains and the feeds,
+/// and the constant is rounded down from 3.42, which understates the price by about a percent.
+/// `docs/batched-decode.md` has the take.
+const PASS_RATIO: f64 = 3.4;
 
 /// Decode milliseconds one second of recognised audio costs at one row, on this machine's
-/// graphics path: the pinned recording's 14.21 s of decode over its 318 s of audio. The pieces
-/// cover about 301 s of that, so the rate over the speech a batch actually serves is a little
-/// higher (47.2); dividing by the whole recording understates the seconds a batch removes and
+/// graphics path: the pinned recording's 15.77 s of one-row decode over its 318 s of audio,
+/// from the take against the lane arm in `docs/batched-decode.md`. The pieces cover about
+/// 301 s of that, so the rate over the speech a batch actually serves is a little higher
+/// (52.4); dividing by the whole recording understates the seconds a batch removes and
 /// therefore overstates its price, which is the way the gate should err.
-const DECODE_MS_PER_AUDIO_S: f64 = 44.7;
+const DECODE_MS_PER_AUDIO_S: f64 = 49.6;
 
 /// Decode milliseconds a lane batch removes from one second of recognised audio: what one row
-/// costs, less the batch's own share of it — `1 - PASS_RATIO / LANES` of the row. ~19 ms a
+/// costs, less the batch's own share of it — `1 - PASS_RATIO / LANES` of the row, 21.5 ms a
 /// second at six lanes.
 const LANE_MS_PER_AUDIO_S: f64 = DECODE_MS_PER_AUDIO_S * (1.0 - PASS_RATIO / LANES as f64);
 
@@ -223,14 +222,15 @@ mod tests {
     const TYPICAL_SECONDS: f64 = 27.3;
 
     #[test]
-    fn a_lane_plane_is_the_stated_forty_two_mib() {
-        let one = planes_mib(&cfg(), 192, 1);
-        assert!((one - 42.2).abs() < 0.1, "one lane prices at {one} MiB");
-        let six = planes_mib(&cfg(), 192, LANES);
-        assert!((six - 253.2).abs() < 0.5, "six lanes price at {six} MiB");
-        let price = price(&cfg(), 192, SPEECH_SECONDS);
+    fn a_lane_plane_is_the_stated_size() {
+        let capacity = crate::listen::RUNG_CAPACITY;
+        let one = planes_mib(&cfg(), capacity, 1);
+        assert!((one - 35.2).abs() < 0.1, "one lane prices at {one} MiB");
+        let six = planes_mib(&cfg(), capacity, LANES);
+        assert!((six - 211.3).abs() < 0.5, "six lanes price at {six} MiB");
+        let price = price(&cfg(), capacity, SPEECH_SECONDS);
         assert!(
-            (price.added_mib - 276.2).abs() < 0.6,
+            (price.added_mib - 225.3).abs() < 0.6,
             "six lanes with their arena price at {} MiB",
             price.added_mib
         );
@@ -238,22 +238,22 @@ mod tests {
 
     #[test]
     fn the_long_row_pays_at_the_stated_price() {
-        let long = price(&cfg(), 192, SPEECH_SECONDS);
+        let long = price(&cfg(), crate::listen::RUNG_CAPACITY, SPEECH_SECONDS);
         assert!(long.pays(), "the long row pays {}", long.per_ms());
         assert!(
-            (long.per_ms() - 0.048).abs() < 0.001,
-            "the long row prices at {} MiB/ms, not the stated 0.048",
+            (long.per_ms() - 0.035).abs() < 0.001,
+            "the long row prices at {} MiB/ms, not the stated 0.035",
             long.per_ms()
         );
     }
 
     #[test]
     fn the_typical_row_does_not_pay() {
-        let typical = price(&cfg(), 192, TYPICAL_SECONDS);
+        let typical = price(&cfg(), crate::listen::RUNG_CAPACITY, TYPICAL_SECONDS);
         assert!(!typical.pays(), "the 30 s row pays {}", typical.per_ms());
         assert!(
-            (typical.per_ms() - 0.53).abs() < 0.01,
-            "the 30 s row prices at {} MiB/ms, not the stated 0.53",
+            (typical.per_ms() - 0.38).abs() < 0.01,
+            "the 30 s row prices at {} MiB/ms, not the stated 0.38",
             typical.per_ms()
         );
         assert!(typical.refuse(6).contains("ceiling"));

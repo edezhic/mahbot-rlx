@@ -25,6 +25,20 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Changed
 
+- Transcription's piece aim is **5 s**, not 7, and the cut searches a half second either side
+  of a piece's even share instead of only back from it. The aim is **the most a piece's share
+  may be**: a stretch of speech longer than it is divided into the fewest equal pieces that
+  respect it, so pieces are typically shorter than the aim and a cut can leave a piece past it
+  by two search windows; the accuracy measurement reports the median piece beside every arm, per
+  source. The aim is chosen by measured word-level accuracy, not by the frame ladder's shape:
+  `tests/transcript_accuracy.rs` (run by `just mahbot-transcript-accuracy`) counts wrong words
+  and the median piece per source and per aim. The rule, the counts and the cost live in
+  `CUT_SECONDS`' doc comment, and the geometry derived from the aim in `listen::RUNG_CAPACITY`'s.
+  Reading a stretch 1.5 aims long as one piece was measured and not taken — it reads every
+  source worse at the shipped aim — and `transcribe::divide`'s note states that comparison. A
+  caller sees a finer tiling, and `STAND.md`'s 318 s row is the record of it.
+  `transcribe::CUT_EARLY_HOPS` is now `CUT_WINDOW_HOPS`.
+
 - The cooperative implicit-GEMM convolution is now verified on the device before
   anything admits it. It is the one cooperative kernel the product reaches whose
   second operand is a threadgroup tile it gathers itself, so no matmul
@@ -121,6 +135,15 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   takes upstream's `default` back.
 
 ### Removed
+
+- `transcribe::FILLER_SECONDS` — a fixed three seconds the placeholder guard applied over.
+  The threshold is `CUT_SECONDS` now, so it moves with the piece length instead of refusing
+  a short piece's reading.
+
+- `transcribe::overlap_words` and its unit test. The accuracy measurement counts
+  the seams a de-duplication would act on — a region opening with the word the previous
+  one ended on — and finds none at the shipped aim on any source; outside it they are too
+  few for a de-duplication pass to earn its place.
 
 - `mahbot-inference` no longer withholds audio from the recogniser on the CED
   tagger's opinion. A span the voice-activity detector calls speech is cut and

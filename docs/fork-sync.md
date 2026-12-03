@@ -122,7 +122,7 @@ each member at its *default* features, so a target behind
 `required-features = "backend-tests"` is still skipped — the wgpu integration
 suite among them. `test-gpu` is what builds those, which is why
 `ci-workspace` names it. `test-workspace` names one feature itself —
-`--features mahbot-inference/hand-run` — because that crate's twenty-two hand-run
+`--features mahbot-inference/hand-run` — because that crate's twenty-three hand-run
 targets were part of the whole-set run before they were gated (its manifest says
 why), and a whole-set run that stopped reaching them would lose coverage without
 saying so.
@@ -422,10 +422,11 @@ The first change to spend under this rule is the decode's **lanes**
 ([batched-decode.md](batched-decode.md)): six independent key/value planes and the lane graph's
 own arena, held for the process because a lane batch is a property of the pair's body rather
 than of one call, so the price is paid once and every later row reads on it. Its figure is
-0.0487 MiB/ms of added resting footprint and 0.0483 of peak — 288 MiB of added resting and 286
-of peak for the 5.92 s of decode the route removes — inside the ceiling by 2–3 %, and that
-thinness is the honest figure. The note carries the reading, the row that forms no batch and
-therefore pays nothing, and what gives the lanes back.
+0.035 MiB/ms of added **peak** footprint — 225.3 MiB of planes and arena for the 6.47 s of
+decode the route is predicted to remove — inside the band, because the shorter pieces left more
+of the row in the decode while the smaller capacity cut the planes; the peak is the column that
+carries the batch, since the resting reading rises under the planes themselves. The note carries
+the reading, the row that forms no batch and therefore pays nothing, and what gives the lanes back.
 
 ## 8. Records are files, and the comparison is paired takes
 

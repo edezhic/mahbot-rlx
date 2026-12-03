@@ -12,7 +12,7 @@
 //! * a paste onset at a seam lands within one detector hop, and whole-input
 //!   conditioning is time-preserving;
 //! * the pinned corpus clip's transcript and digest, reported as a witness;
-//! * the long recordings are read as what was said, through both reading paths;
+//! * the long recordings read through both paths, and neither invents a repetition;
 //! * the synthesis round trip — that the hearing reaches the text's closing words and
 //!   does not run away, with a control for each way it can fail.
 //!
@@ -247,42 +247,53 @@ fn the_pinned_clip_reads_as_its_witness() {
 }
 
 /// What the engine says about long real audio, and the audio it says it about: a corpus
-/// recording, the first `seconds` of it, and the text the one-shot path returned — read once
-/// against the recording and confirmed to follow its speech, so a regression fails here
-/// because the words changed. The second carries the recogniser's own mishearings, pinned as
-/// it said them.
+/// recording, the first `seconds` of it, and the text the one-shot path returned at the
+/// shipped aim, so a regression fails here because the words changed. Both are the
+/// recogniser's own reading, pinned as it said them — neither is checked against the
+/// recording, so neither is a transcript and neither is known to be closer than the other.
+/// Against the 7 s pin the movement is mixed. The Portuguese now names the site ("Librivox",
+/// "librivox.com") where that pin read "Revox" and "divulgs", and reads "Amor de predição" for
+/// "Amor Predição". The English moved on most of the passage — "they just hold the. Panel, we'll
+/// start at my far right", "My assumption is here" and "Walk to a cord and jump over a leap" are
+/// not in the pin, which read "pull the the start of my slide", "Your response is yes" and "afford
+/// to enjoy the luxury" there. Which is closer is not known here: this pin witnesses the output,
+/// and `tests/transcript_accuracy.rs` counts the recordings the accuracy material actually
+/// carries.
 const LONG_READINGS: &[(&str, usize, &str)] = &[
     (
         stand::RECOGNITION_RECORDING,
         30,
-        "dedicação e introdução de amor de perdição Esta é uma gravação de Revox. Todas as \
-         gravações de Revox estão em domínio público. para mais informações ou para ser um \
-         voluntário, por favor visite divulgs gravado por Sandra Luna, Amor Predição de Camilo \
-         Castelo Branco, dedicação e introdução ao ilustre simão",
+        "Dedicação e introdução de amor de perdição. Esta é uma gravação do Librivox, todas as \
+         gravações do Librivox estão em domínio público. Para mais informações ou para ser \
+         voluntário, por favor visite librivox.com. gravado por Sandra Luna. Amor de predição de \
+         Camilo Castelo Branco. Dedicatória e introdução ao ilustreíssimo",
     ),
     (
         "speech/us-gov/speech-us-gov-0130.wav",
         35,
-        "District court judge, confined by the law, to order changes to violations that are. \
-         So let me just pull the the start of my slide. This is the beginning. Your response is \
-         yes. You would want to afford to enjoy the luxury, yes, and no. No, we're of course \
-         just. Yeah, I have control now. So do you? I do. Hendrix. Yes, ma'am. Why? Yes, \
-         because people have ears on their ears.",
+        "District court judge, confined by the law, to order changes. To to violations that are \
+         recurring, they just hold the. Panel, we'll start at my far right. My assumption is \
+         here. This is the minute your response. Yes, you would. Walk to a cord and jump over a \
+         leap. Is that correct? Yes, sir. Okay, and ma'am. No, I. No, of course, yes. I'd have \
+         to consult with our counsel to give you a better answer than I do. Yes, ma'am. \
+         Quickly, yes, sir. Is because when people have errors on their report.",
     ),
 ];
 
-/// **The long recordings are read as what was said, through both reading paths.** The
-/// stand's typical thirty seconds and the thirty-five seconds of a second real recording,
-/// each through the one-shot path and through the product's, on the same audio.
+/// **The long recordings read through both paths, and neither invents a repetition.** The
+/// stand's typical thirty seconds and the thirty-five seconds of a second real recording, each
+/// through the one-shot path and through the product's, on the same audio: the one-shot reading
+/// is the pinned text, the product's is not empty, and neither says a phrase more often than the
+/// pin does.
 ///
 /// The defect this holds against is one pass over the whole input: thirty seconds in one
 /// prompt came back as `vitória, emoção, emoção, …`, one phrase twenty-five times and none
-/// of the recording's words. So the one-shot reading is the pinned text, and neither path
-/// says a phrase more often than that text does — repetition past the recording's own is
-/// the invented words this check exists for.
+/// of the recording's words. So the one-shot reading is the pinned text — the recogniser's
+/// own, not a transcript — and neither path says a phrase more often than that text does:
+/// repetition past the pinned reading's own is the invented words this check exists for.
 #[test]
 #[ignore = "needs the models, the tagger and the pinned corpus; run by hand"]
-fn long_recordings_are_read_as_what_was_said() {
+fn long_recordings_read_through_both_paths() {
     support::assert_tail_group_shipped();
     let Some((pair, tagger)) = open() else {
         return;
@@ -340,10 +351,10 @@ fn long_recordings_are_read_as_what_was_said() {
         assert_eq!(
             reference::words(&read.text),
             reference::words(expected),
-            "the one-shot reading of {name} is no longer what the recording says"
+            "the one-shot reading of {name} is no longer the reading the tree pins"
         );
-        // A phrase a reading says more often than the recording's own text is invented,
-        // whichever path produced it: the pinned text is the count every reading is held to.
+        // A phrase a reading says more often than the pinned reading does is invented,
+        // whichever path produced it: the pin is the count every reading is held to.
         for (path, text) in [
             ("one-shot", read.text.as_str()),
             ("product", heard.as_str()),
@@ -352,25 +363,24 @@ fn long_recordings_are_read_as_what_was_said() {
                 println!("repeat {name} {path}: no phrase said twice");
                 continue;
             };
-            println!("repeat {name} {path} {phrase:?} ×{said}, the recording ×{recorded}");
+            println!("repeat {name} {path} {phrase:?} ×{said}, the pinned reading ×{recorded}");
             assert!(
                 said <= recorded,
-                "the {path} path on {name} says {phrase:?} ×{said}; the recording says it \
+                "the {path} path on {name} says {phrase:?} ×{said}; the pinned reading says it \
                  ×{recorded}"
             );
         }
     }
 }
 
-/// The phrase `text` repeats most often beyond `recording`'s own count of it, with both
-/// counts: the invented repetition, whichever path produced it. Only a phrase the reading
-/// says more than once is a repeat — one it says once is a word the recording spells
-/// differently, not a repetition — so a reading with none of those is `None`. Words are
-/// compared the way the pin compares them, over the guards' own
-/// [`transcribe::REPEAT_GRAM`].
-fn worst_repeat(text: &str, recording: &str) -> Option<(String, usize, usize)> {
+/// The phrase `text` repeats most often beyond `pinned`'s own count of it, with both counts:
+/// the invented repetition, whichever path produced it. Only a phrase the reading says more than
+/// once is a repeat — one it says once is a word the pinned reading spells differently, not a
+/// repetition — so a reading with none of those is `None`. Words are compared the way the pin
+/// compares them, over the guards' own [`transcribe::REPEAT_GRAM`].
+fn worst_repeat(text: &str, pinned: &str) -> Option<(String, usize, usize)> {
     let words = reference::words(text);
-    let said = reference::words(recording);
+    let said = reference::words(pinned);
     let count = |haystack: &[String], phrase: &[String]| {
         haystack
             .windows(transcribe::REPEAT_GRAM)

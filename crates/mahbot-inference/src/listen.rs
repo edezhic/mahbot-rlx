@@ -334,14 +334,15 @@ enum RungFront {
     Grouped(GroupFront),
 }
 
-/// The capacity every rung's decode graph is compiled at: the longest rung's prompt rows —
-/// 3 head + 6 text + 768/8 = 96 audio + 6 tail = 111 — plus the most tokens a chunk of the
-/// longest piece may generate ([`crate::transcribe::CHUNK_TOKENS_PER_S`] over the 7.5 s a
-/// cut can leave = 76). 187 at the worst, rounded up to the next multiple of eight. A piece
-/// read again with the recording's language declared adds that tag's ids to its prompt
-/// (three for a one-token name), and a walk that outgrows the capacity grows its own graph,
-/// as any clip does.
-pub const RUNG_CAPACITY: usize = 192;
+/// The capacity every rung's decode graph is compiled at: the longest piece a cut can
+/// leave — the shipped aim ([`CUT_SECONDS`](crate::transcribe::CUT_SECONDS)) plus the window a
+/// cut searches either side of its share — at its rung's prompt rows (fifteen fixed rows and
+/// the piece's audio tokens), plus that piece's token budget (`crate::transcribe::chunk_budget`)
+/// and the three ids a one-token declared language adds, rounded up to the next multiple of
+/// eight. A walk that outgrows the capacity grows its own graph, as any clip does.
+/// `the_capacity_is_the_longest_pieces_need` derives it from the shipped aim, so retuning the
+/// aim or the budget without the capacity fails there.
+pub const RUNG_CAPACITY: usize = 160;
 
 impl Rung {
     /// One rung of the ladder: its front end and the pair's decode graph. `sizes` are the
@@ -591,14 +592,15 @@ pub const GROUP: usize = 16;
 pub const PAIR: usize = 2;
 
 /// Pieces one grouped encoder-tail pass carries, at most. A rung's chunks are independent,
-/// and a single 768-frame chunk hands the tail 96 rows: on this machine that pass is
-/// 42.4 ms, 30.0 ms per chunk at four in one pass and 28.3 at eight, with the tail compiled
-/// at the group's own size. What a group buys back is the pass's fixed cost, not the weight
-/// reads — the tail's packed multiplies are already on the cooperative tile at 96 rows, so a
-/// pass reads each weight once whether it carries one chunk or four.
+/// and a chunk hands the tail its own audio rows — 96 at the 768-frame rung these readings
+/// were taken on, 80 at the 640 the shipped aim's widest piece compiles at. On this machine
+/// that pass is 42.4 ms, 30.0 ms per chunk at four in one pass and 28.3 at eight, with the
+/// tail compiled at the group's own size. What a group buys back is the pass's fixed cost,
+/// not the weight reads — the tail's packed multiplies are already on the cooperative tile at
+/// that width, so a pass reads each weight once whether it carries one chunk or four.
 ///
-/// Four is where the saving per byte of arena stops paying. The tail's arena at the top rung
-/// is 39 MiB at one chunk, 61 at four (+22) and 91 at eight (+52): four buys 88 % of eight's
+/// Four is where the saving per byte of arena stops paying. The tail's arena at that rung is
+/// 39 MiB at one chunk, 61 at four (+22) and 91 at eight (+52): four buys 88 % of eight's
 /// per-chunk saving — 12.4 of the 14.1 ms — for 42 % of its arena, and the last 1.7 ms per
 /// chunk is not worth another 30 MiB of it. Eight is admitted on its arena alone — 91 MiB —
 /// and what a wider cap would cost is the peak column, which `STAND.md` carries.
@@ -623,11 +625,11 @@ pub const MAX_TAIL_GROUP: usize = 8;
 /// The fewest chunks a rung is grouped at all with: a rung of one chunk keeps the fused
 /// conv+tail graph, and so does a rung of two.
 ///
-/// Resting memory is why, and the 10 s row is the reading: grouped at two — its one
-/// 512-frame rung — it reads 1.798 GiB of resting GPU against the per-chunk arm's 1.785 in
-/// both paired takes, for a warm call the two arms do not tell apart (967.2 ms against 970.0).
-/// Fourteen MiB of a column that may not rise is not bought with a few percent of a 970 ms
-/// row, so the rule is a chunk count and not a lane count.
+/// Resting memory is why. The reading that introduced the rule was the 10 s row with its two
+/// 512-frame chunks in one tail pass — the grouping this rule now refuses: 1.798 GiB of
+/// resting GPU against the per-chunk arm's 1.785 in both paired takes, for a warm call the two
+/// arms did not tell apart. Fourteen MiB of a column that may not rise is not bought with a
+/// few percent of a row, so the rule is a chunk count and not a lane count.
 ///
 /// The deep rows fall instead, because what they stop holding is the fused encoder at their
 /// deep rungs: with the shared weight pool disabled the per-chunk arm reads 2.89 GiB against
@@ -1957,8 +1959,9 @@ impl Lanes {
     /// Whether a live lane's cache has reached the compiled capacity, so a step's row would
     /// have nowhere to go: the batch stops and hands its lanes over.
     ///
-    /// A backstop, not a route: a rung's prompt is at most `RUNG_CAPACITY`'s 111 rows and a
-    /// piece's budget at most 76 tokens, so a lane stops at 187 of 192 whatever it reads.
+    /// A backstop, not a route: at the shipped cut a rung's prompt is at most 95 rows and a
+    /// piece's budget at most 61 tokens, so with the three ids a declared language adds a lane
+    /// stops at 159 of 160 whatever it reads.
     fn full(&self) -> bool {
         self.live
             .iter()
@@ -2400,6 +2403,36 @@ mod tests {
             rung_group_size(23, 1),
             1,
             "a cap of one is the per-chunk arm"
+        );
+    }
+
+    /// The capacity is the longest piece's need, not a second hand-derived figure: the
+    /// rung the longest piece is compiled at, its prompt rows, that piece's token budget
+    /// and the three ids a declared one-token language adds, rounded up to eight. Retuning
+    /// the aim, the window or the budget without the capacity fails here.
+    #[test]
+    fn the_capacity_is_the_longest_pieces_need() {
+        let cut = crate::transcribe::Cut::SHIPPED;
+        let longest = cut.longest_piece_samples();
+        let frames = crate::transcribe::FRAME_RUNGS
+            .iter()
+            .copied()
+            .find(|rung| *rung >= longest / graphs::MEL_HOP)
+            .expect("the ladder covers the longest piece");
+        let prompt = prompt_len(graphs::asr_tokens(frames), 0);
+        let seconds = longest as f64 / f64::from(crate::transcribe::RATE);
+        let need =
+            prompt_len(graphs::asr_tokens(frames), 3) + crate::transcribe::chunk_budget(seconds);
+        assert_eq!(
+            RUNG_CAPACITY,
+            need.div_ceil(8) * 8,
+            "the {frames}-frame rung's {prompt}-row prompt and {need}-row need price at a \
+             different capacity"
+        );
+        assert_eq!(
+            crate::reference::LISTEN_PIECE_PROMPT_ROWS,
+            prompt,
+            "the prompt shape the loop checks build at is the one this capacity is derived from"
         );
     }
 

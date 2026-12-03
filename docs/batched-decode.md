@@ -1,39 +1,39 @@
 # Batched multi-row decode: the reading, and the lanes that ship
 
 A long recognition call cuts its recording into independent pieces and decodes them one
-after another — about fifty pieces, about 1 300 decode steps on the pinned recording, each
-streaming the body's ~1.1 GB of packed weights
+after another — 69 pieces, about 1 400 decode steps on the pinned recording,
+each streaming the body's ~1.1 GB of packed weights
 ([`decode_token_rate.rs`](../crates/mahbot-inference/tests/decode_token_rate.rs) pins the
 geometry and that figure). The pieces are independent, so several can decode in one pass
 sharing one weight read.
 
 The first attempt at this judged the route against a bar — a pass of `n` lanes at most half a
 one-row pass per token, so at four lanes a pass at most 2× a one-row pass — and missed on
-that and on memory, so nothing shipped; its reading is below, because it is the reading the
-shipped route is priced on. What ships is **lanes**: six pieces stepping together, each with
-its own key/value plane and its own key-padding row, so one weight read serves every lane
-while no lane's answer depends on another's history
+that and on memory, so nothing shipped. Its reading is the first table below: it is the cost
+side of the price — what a pass costs against a one-row pass — and the shipped route's own
+ratio is re-measured at the end of this note. What ships is **lanes**: six pieces stepping
+together, each with its own key/value plane and its own key-padding row, so one weight read
+serves every lane while no lane's answer depends on another's history
 ([`lanes.rs`](../crates/mahbot-inference/src/lanes.rs),
 [`graphs::body_lanes_chain_planes`](../crates/mahbot-inference/src/graphs.rs)).
 
 ## The reading
 
-One process on an M3 Pro 18 GiB, release, at capacity 181 — the top rung's 111-row prompt
-plus a 7 s piece's 70-token budget. The product's rung path compiles its decode graph at 192
-instead: the same 111-row prompt plus the 76 tokens a 7.5 s piece (the cut's 7 s plus its
-0.5 s search window) may generate, 187 rounded up to the next multiple of eight
-([`listen.rs`](../crates/mahbot-inference/src/listen.rs)'s `RUNG_CAPACITY`). Every lane
-ratio below is at planes ~6% smaller than the product's, and the attempt's memory column is
-at that same capacity, so a reader re-deriving either from 192 will not match; the margin to
-the bound at the four-lane operating point is wide enough that a flip is implausible. Each
-arm is one graph, warmed, then the median of nine passes; the arms ran in one process, one
-after another (1, 4, 6, 8), not round-robin. The 6- and 8-lane arms are past the attempt's
-per-lane plane budget; they show only how the pass scales. The one-row arm is the shipped
-decode body, so the denominator is not a second route. The first-touch ordering bias
+One process on an M3 Pro 18 GiB, release, at capacity 181 — a 111-row prompt plus a 70-token
+budget, the geometry the attempt priced. The product's rung path compiles its decode graph at 160
+instead ([`listen.rs`](../crates/mahbot-inference/src/listen.rs)'s `RUNG_CAPACITY`): the longest
+piece a 5 s aim can leave, 6.02 s — the aim plus the window a cut searches either side of its
+share — at its 640-frame rung's 95-row prompt, plus that piece's 61-token budget and the three
+ids a declared language adds, 159 rounded up to the next multiple of eight. Every lane ratio
+below is at planes 13 % larger than the product's, so each pass here reads more attention than
+the same route would at 160. Each arm is one graph, warmed, then the median of nine passes; the
+arms ran in one process, one after another (1, 4, 6, 8), not round-robin. The 6- and 8-lane arms
+are past the attempt's per-lane plane budget; they show only how the pass scales. The one-row
+arm is the shipped decode body, so the denominator is not a second route. The first-touch
+ordering bias is not excluded, because a byte-identical control drifting is what the note in
 [`gguf_gemm_grouped_weight_reuse.rs`](../crates/backends/rlx-wgpu/tests/gguf_gemm_grouped_weight_reuse.rs)
-records — a byte-identical control drifting, later arms reading fast — is therefore not
-excluded, and it would flatter the grouped arms, which run after the one-row denominator;
-the verdict does not rest on it.
+records, and it would flatter the grouped arms, which run after the one-row denominator; the
+verdict does not rest on it.
 
 | lanes | one pass | per token |
 |---|---|---|
@@ -45,9 +45,8 @@ the verdict does not rest on it.
 Every figure with a home is named where it appears: the decode geometry and the 1 100 961 792
 bytes per token in `decode_token_rate.rs`, the grouped multiply's 1.72–1.82× band in
 `gguf_gemm_grouped_weight_reuse.rs`, `GROUPED_ROWS` and `ceil(m / 8)` in `gguf_gpu.rs`, the
-product's 192-row capacity in `listen.rs`, the record's take in `STAND.md`, the 68 regions in the
-stand's console detail line and the 1 287-token decode count in its `MAHBOT_PHASE_SPLIT`
-`phases:` line — takes, not stored records.
+product's 160-row capacity in `listen.rs`, the record's take in `STAND.md`, and the token counts
+and rung census in the `phases:` lines of the take below — a take, not a stored record.
 
 ## What ships
 
@@ -61,19 +60,18 @@ prefix and nothing of its neighbours'. The append is one row copy per lane: the
 along the axis is the one shape where aliasing is exact, so
 [`kv_append_alias_is_contiguous`](../crates/core/rlx-fusion/src/lower_kv_append.rs) admits it
 and every backend's lowering emits one copy per outer row. Six lanes is the count the price was
-stated on. Eight would add 337.6 MiB of planes, and whether it clears the ceiling depends on
-which denominator is used (0.042–0.048); the step from six to eight alone prices at 0.056, above
-the ceiling, so it is not built.
+stated on; [`lanes::LANES`](../crates/mahbot-inference/src/lanes.rs) states what eight would cost
+and why a different lane count is a re-measurement rather than a knob.
 
-**The gate is the price, per row.** A batch's footprint is `lanes::planes_mib` — 253.2 MiB for
-six lanes at the recognition capacity — plus the lane graph's own arena, booked at 23 MiB: the
-paired arms' resting graphics rose 261 MiB where the planes at their smaller capacity are 239,
-and the record's long-row peak rose 266 where the planes are 253, so the larger residual is
-booked and the price errs high. It is bought with the row time it removes, at 0.03–0.05 MiB per
-millisecond. The pinned recording's pieces cover about 301 s of its 318; one row's decode over
-that is 13.5 s, and a six-lane pass removes 42.8 % of it — 5.8 s — so the batch prices at
-**0.048 MiB/ms** and forms. The 30 s row cuts into six pieces, removes 0.52 s, and prices at
-0.53 MiB/ms: it forms no batch and reads exactly as it did, with no graph, no planes and no host
+**The gate is the price, per row.** A batch's footprint is `lanes::planes_mib` — 211.3 MiB for
+six lanes at the shipped capacity — plus the lane graph's own arena, booked at 14 MiB: the arms'
+peak graphics rose 224.5 MiB where the planes are 211.3, and the peak is the column that carries
+the batch (the resting column rises 100 MiB, under the planes themselves). It is bought with
+the row time it removes, at 0.03–0.05 MiB per millisecond. The pinned recording's pieces cover
+about 301 s of its 318; one row's decode over that is 14.93 s, and a six-lane pass removes
+6.47 s of it, so the batch prices at **0.035 MiB/ms**, inside the band, and forms. The 30 s
+row's pieces cover 27.3 s of its audio, so the model removes 0.59 s and the batch prices at
+0.38 MiB/ms: it forms no batch and reads exactly as it did, with no graph, no planes and no host
 buffer built. `MAHBOT_LANES=0` is the A/B arm and screens the take. A lane route that will not
 build or feed on an adapter falls back to the one-row decode for the rest of the call, so the
 route is never the reason a row fails; a build that was refused is remembered for that pair, so
@@ -88,8 +86,8 @@ a time, so the rest are handed to the one-row decode with their caches intact an
 continues where it stopped — which is what keeps an unbalanced batch from costing a piece more
 than reading it alone. The rows move out of a lane's plane into the one-row graph a layer at a
 time, under the walk lock: the whole cache at once would be a host block of
-`[layers, written, hkv]` f32 per hand-off — up to 21 MiB each way — that the process keeps after
-freeing it, and one layer at a time is a couple of MiB.
+`[layers, written, hkv]` f32 per hand-off — up to 17.5 MiB each way at the shipped capacity —
+that the process keeps after freeing it, and one layer at a time is a couple of MiB.
 
 **Resting, not per call.** A lane batch is a property of the pair's body rather than of one
 call, so the graph and its planes are built by the first row whose price pays for them and held
@@ -105,45 +103,41 @@ that fell back to the processor cannot have built one.
 
 ## The measured row
 
-Paired takes of one unchanged binary, one process per arm, `MAHBOT_PHASE_SPLIT=1`, on the
-pinned 318 s recording:
+Two takes of one binary, one process per arm, `MAHBOT_PHASE_SPLIT=1`, on the pinned 318 s
+recording at the shipped cut — the take [`lanes.rs`](../crates/mahbot-inference/src/lanes.rs)'s
+`PASS_RATIO` and `DECODE_MS_PER_AUDIO_S` are derived from:
 
 | | without lanes | with lanes |
 |---|---|---|
-| decode, warm | 14.21 s over 1 287 tokens | 8.11 s |
-| row, warm | 24.89 s | 18.59 s |
-| row, cold | 26.23 s | 20.52 s |
+| decode, warm | 15.77 s over 1 381 tokens | 8.99 s |
+| row, cold | 28.18 s | 21.48 s |
+| row, warm | 27.53 s | 20.95 s |
 
-**6.10 s off the decode and 6.30 s off the warm row**, 0.571 of a one-row pass per token — the
-shipped route's own ratio, where the cost arm above is 3.3 one-row passes at six lanes, so the
-shipped route is slightly worse than the arm it was priced on and the gate uses its figure. The
-row's answer is unchanged in every take: the same `34cc9d83…` digest, 68 regions, 51 of them
-read.
+**6.78 s off the decode and 6.58 s off the warm row**, 0.570 of a one-row pass per token — 3.42
+one-row passes a pass, rounded down to the 3.4 the gate uses, where the cost arm above is
+3.2–3.3 at six lanes: the shipped route is slightly worse than the arm it was priced on. The
+row's answer was unchanged in both takes: the same digest, 86 regions.
 
-The footprint those seconds cost, from `STAND.md`'s two takes of the same row:
+The footprint those seconds cost, from the same take:
 
 | | one-row decode | lanes |
 |---|---|---|
-| resting system | 176.7 MiB | 231.7 MiB |
-| resting GPU | 1.66 GiB | 1.91 GiB |
-| peak system | 210.8 MiB | 233.8 MiB |
-| peak GPU | 1.90 GiB | 2.16 GiB |
+| resting system | 179.6 MiB | 198.2 MiB |
+| resting GPU | 1.75 GiB | 1.85 GiB |
+| peak system | 182.4 MiB | 200.3 MiB |
+| peak GPU | 1.84 GiB | 2.06 GiB |
 
-Resting rises by 311 MiB and peak by 289 in the record's takes, and its long row goes from
-25.45 s warm to 18.85 s and from 40.22 s cold to 19.51 s. The device side of that rise is the
-route itself — 253 MiB of key/value planes and 23 MiB of the lane graph's own arena, the 276 MiB
-`lanes::price` books — and both graphics columns show it: resting 1.66 GiB → 1.91 GiB is
-+256 MiB, which is the six planes, and peak 1.90 GiB → 2.16 GiB is +266, which is the planes and
-the arena. The host side is +55 MiB of resting and +23 of peak — a rung's gathered projections
-and the batch's logits readback, which the price's arithmetic does not book.
+Resting rises by 18.6 MiB of host and 100 of graphics, and peak by 17.9 of host and 224.5 of
+graphics; the device side is the route itself, against the 225.3 MiB `lanes::price` books, and
+the host side is a rung's gathered projections and the batch's logits readback, which the
+price's arithmetic does not book.
 
-**The price is stated on the decode the route removes, not on the whole row.** A paired take
-that also carried the footprint columns removed 5.92 s of decode for 288 MiB of added resting
-and 286 of peak: **0.0487 and 0.0483 MiB/ms**. It is a different round of the same row from the
-record's takes above — the resting column reads 311 MiB there and 288 here — and it is the round
-quoted because it removed the less decode; the speed table's 6.10 s would price 288 MiB at 0.047.
-Both are inside the 0.05 ceiling and neither by much: the margin is 2–3 %, and the route's own
-device cost alone is 0.047 at that denominator. That thinness is the honest figure.
+**The price is stated on the decode the route removes, not on the whole row, and on the peak
+footprint** — the column that carries the batch, and the one whose rise matches the planes. The
+resting column rises under the planes themselves, so it cannot be what the batch is charged for.
+225.3 MiB of planes and arena against the 6.47 s the model predicts for the pinned recording's
+~301 s of covered speech is **0.035 MiB/ms**; the take removed 6.78 s, so the model errs high,
+which is the way a gate should err.
 
 [`tests/lane_decode.rs`](../crates/mahbot-inference/tests/lane_decode.rs) holds both halves of
 the claim: the six-lane graph against the shipped one-row body's logits, per lane and per step,
@@ -172,9 +166,10 @@ hand-off's own rows are moved a layer at a time for the same reason. What is lef
 batch's own transients, and the record's columns carry them.
 
 **The residual between the multiply and the pass.** The attempt could not explain what a pass
-spends beyond the multiply. The product's own arm answers it: 0.571 per token at six lanes is
-3.43 one-row passes a pass, against the multiply's own ~1.8× band — the rest is the six
-attention chains and the feeds, which is why six lanes and not four is the count that pays.
+spends beyond the multiply. The re-measurement at the shipped aim answers it: 0.570 of a one-row
+pass per token at six lanes is 3.42 passes a pass, the attempt's own arm reads 3.2–3.3× (its
+planes 13 % larger), and the multiply's band is ~1.8× — so the rest is the six attention
+chains and the feeds, which is why six lanes and not four is the count that pays.
 
 ## License
 

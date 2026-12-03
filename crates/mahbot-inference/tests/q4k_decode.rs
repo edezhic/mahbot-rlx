@@ -25,13 +25,14 @@
 use std::time::Instant;
 
 use mahbot_inference::loader::{Class, Model, Role, Store};
+use mahbot_inference::reference::LISTEN_PIECE_PROMPT_ROWS;
 use rlx_gguf::{GgmlType, Q4K_BLOCK_BYTES, QK_K};
 use rlx_ir::quant::QuantScheme;
 
 mod support;
 
-/// The prefill's row count: a recognition chunk is 79 rows through the body.
-const BODY_ROWS: usize = 79;
+/// The prefill's row count: the widest piece the shipped aim can leave, from its one home.
+const BODY_ROWS: usize = LISTEN_PIECE_PROMPT_ROWS;
 
 /// The recognition pair's two files, the body first — a tree without them skips.
 fn models() -> Option<Vec<Model>> {

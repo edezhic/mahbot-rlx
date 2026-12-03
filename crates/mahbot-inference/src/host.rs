@@ -16,12 +16,13 @@ use anyhow::Result;
 /// the graph's f32 synthetic tables (for a whole wave window) would drift.
 ///
 /// A request that starts at position zero is a **prefix** table — a prompt's, or a
-/// wave window's first run — and is served from the memo, which is why a
-/// recognition call builds each of its six prompt lengths once instead of once per
-/// piece: 51 pieces over six lengths of 31–111 rows rebuild 3.3 ms of tables a call,
-/// and 0.2 ms from the memo. A request from a non-zero position is one or two rows of
-/// a decode step and is built here: caching those would be a table per position, not
-/// one per shape.
+/// wave window's first run — and is served from the memo, which is why a recognition call
+/// builds each of its prompt lengths once instead of once per piece: a 98-row table takes
+/// ~0.1 ms to build and 1.6 µs from the memo, so the 318 s row's 69 pieces — a few lengths
+/// between 31 and 95 rows, or 98 when a declared language adds its three ids — pay about a
+/// tenth of a millisecond a length, about half a millisecond for the row, where a per-piece
+/// build would pay ~7 ms. A request from a non-zero position is one or two rows of a decode
+/// step and is built here: caching those would be a table per position, not one per shape.
 pub fn rope_tables_at(from: usize, rows: usize, hd: usize, base: f64) -> (Vec<f64>, Vec<f64>) {
     if hd / 2 == 0 || rows == 0 {
         return (Vec::new(), Vec::new());
@@ -33,9 +34,10 @@ pub fn rope_tables_at(from: usize, rows: usize, hd: usize, base: f64) -> (Vec<f6
 }
 
 /// The most rows the memo keeps for one `(base, head width)` pair. Every caller's
-/// prefix is a prompt or a wave window — 111 rows is the longest prompt a
-/// 768-frame recognition piece builds — so this is a bound on a shape nothing in the
-/// tree reaches, not a working limit: past it a table is simply built and dropped.
+/// prefix is a prompt or a wave window — 98 rows is the longest prompt a recognition piece
+/// builds, its 95 plus the three ids a declared language adds — so this is a bound on a
+/// shape nothing in the tree reaches, not a working limit: past it a table is simply built
+/// and dropped.
 const ROPE_MEMO_ROWS: usize = 512;
 
 /// One key's prefix tables, `cos`/`sin` over positions `0..cos.len() / half`.
@@ -53,7 +55,7 @@ struct Prefix {
 /// head, which is why they share an entry), the code predictor (`1e6`) and the wave
 /// head (`1e4`), so a memo keyed on the rung or the row count alone would hand one of
 /// them another's table and nothing would refuse it. The tables are f64 and are
-/// retained for the process's lifetime — 111 KiB for the longest recognition prompt at
+/// retained for the process's lifetime — 98 KiB for the longest recognition prompt at
 /// a 128-wide head — so [`crate::release_process_memory`] drops them
 /// ([`clear_rope_memo`]) and the recognition call's ceiling counts them
 /// ([`rope_memo_bytes`]).

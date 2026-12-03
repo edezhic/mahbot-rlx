@@ -26,14 +26,14 @@ use sha2::{Digest, Sha256};
 /// and no other product check reads it.
 pub const LISTEN_CLIP: &str = "speech/us-gov/speech-us-gov-0109.wav";
 /// Recognition: the clip is [`LISTEN_CLIP`], read as the pieces the cut leaves of
-/// it — 1 967 mel frames and 317 prompt rows across them — and 66 generated
-/// tokens.
+/// it — 1 967 mel frames and 332 prompt rows across them — and 77 generated tokens.
 pub const LISTEN_FRAMES: usize = 1_967;
-pub const LISTEN_PROMPT_ROWS: usize = 317;
-pub const LISTEN_GENERATED: usize = 66;
-/// The prompt rows of one recognition piece at the 640-frame rung: 80 audio rows
-/// and the 15 text ones. The shape a prompt graph is built at, not a reading's
-/// total.
+pub const LISTEN_PROMPT_ROWS: usize = 332;
+pub const LISTEN_GENERATED: usize = 77;
+/// The prompt rows of one recognition piece at the rung the longest piece is compiled at:
+/// 80 audio rows and the 15 text ones. The shape a prompt graph is built at, not a
+/// reading's total; `listen`'s `the_capacity_is_the_longest_pieces_need` holds it to the
+/// rung `RUNG_CAPACITY` is derived from.
 pub const LISTEN_PIECE_PROMPT_ROWS: usize = 95;
 
 // The pinned digests in this file are a **witness, not a gate** (owner-directed):
@@ -45,14 +45,21 @@ pub const LISTEN_PIECE_PROMPT_ROWS: usize = 95;
 // digits, and do not spend a round chasing one back.
 /// `digest(generated ids ++ next ++ eos flag ++ written)` over every piece — the
 /// reading's own answer digest, printed as `digest=`.
-pub const LISTEN_ANSWER_DIGEST: u64 = 0x5d84_099e_36ee_0809;
+pub const LISTEN_ANSWER_DIGEST: u64 = 0x3e9d_d855_ae00_c441;
 /// SHA-256 of the decoded transcript, in UTF-8.
 pub const LISTEN_TRANSCRIPT_SHA256: &str =
-    "77ef43cf23793fc2757787a0e8884ded697a5277e4698e62a641c81201e9e780";
+    "bcb7446d5c7eff2638a00cb29e78c763cbd514b5b970eb6259e089c7fede022b";
+/// The reading of the pinned clip as the shipped cut produced it — the words a run's transcript
+/// must read as, up to [`LISTEN_MOVED_WORDS`]. It is the recogniser's own reading, taken as it
+/// said it and not checked against the recording: a witness of the output, whose accuracy
+/// `tests/transcript_accuracy.rs` measures. The pieces the cut leaves set it, so the aim moved it:
+/// at 5 s it is 53 words against the 7 s pin's 47, with `was`→`is`, `of`→`on` and
+/// `fudging`→`plugging`, and a six-word tail ("but you then read the signs") the 7 s cut never
+/// read.
 pub const LISTEN_TRANSCRIPT: &str = "There were emails discovered by the Department of Energy, \
-     which we made public, that indicated that at least there was a. Perception that some of \
-     the scientists who are working and developing these mathematical models of water \
-     infiltration. Were fudging the data, quote unquote. So there was.";
+     which we made public, that indicated that. At least there is a perception that some of the \
+     scientists who are working and developing these. Mathematical models on water infiltration \
+     were plugging the data. Quote unquote. So there was, but you then read the signs.";
 /// Words of [`LISTEN_TRANSCRIPT`] a run may differ in and still read as it: one
 /// moved token lands in one word, and two such moves are still the same sentence.
 /// The word count itself must match — a move across a space merges or splits a
@@ -65,9 +72,9 @@ pub const LISTEN_MOVED_WORDS: usize = 2;
 pub const STAND_RECOGNITION_SHORT_SHA256: &str =
     "ddb855ce801c62184f7bdbee892b89ca60ebb1d08b4569d89fc302f720039ce3";
 pub const STAND_RECOGNITION_TYPICAL_SHA256: &str =
-    "6ed1d9df14dab90f1270019200fa8dc2fedb14f08152beb46ae14cc81dba87b4";
+    "ddb8dfa0dfdf735a44ccb96ac1ea18d7aa1a8cfbd87deb05f598dab34cd63bd5";
 pub const STAND_RECOGNITION_LONG_SHA256: &str =
-    "34cc9d8329eeb0600be7d65612b158a631f7ef0d8055d11118f77a10fe8fcae2";
+    "46919e4ca2770e6964e1d2f3cf6347a27237ef4b9e73ab474d01ca455fe8d341";
 
 /// The stand's two synthesis rows at their draw seed: `digest(&waveform)` and
 /// the waveform's length. A witness, not a gate — the round trip (the render
@@ -538,9 +545,9 @@ mod tests {
             "the transcript's bytes only (every word at its pin)"
         );
         let one_word = LISTEN_TRANSCRIPT.replace("emails", "letters");
-        assert_eq!(headline(&one_word), "1 of 47 words (listed below)");
+        assert_eq!(headline(&one_word), "1 of 53 words (listed below)");
         let truncated = "There were emails discovered";
-        assert_eq!(headline(truncated), "words 4 (pinned 47)");
+        assert_eq!(headline(truncated), "words 4 (pinned 53)");
     }
 
     /// The round trip's three rules and the order they are asked in, on a text long

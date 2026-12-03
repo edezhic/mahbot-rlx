@@ -407,9 +407,9 @@ product_features := "mahbot-rlx-pkg/zstd-native"
 # lib unit tests, doctests, examples and auto-discovered test files from every
 # run.
 #
-# `mahbot-inference` gates twenty-two more targets behind its own `hand-run`
+# `mahbot-inference` gates twenty-three more targets behind its own `hand-run`
 # feature rather than `backend-tests`: every test in them is `#[ignore]`d, so
-# ungated this run links and executes twenty-two binaries that run nothing. `just
+# ungated this run links and executes twenty-three binaries that run nothing. `just
 # test-workspace` and `just lint` enable that feature.
 #
 # No `-j` cap, on either platform: cargo runs test binaries strictly one at a
@@ -454,7 +454,7 @@ test:
 # red out of the box is not a gate: a sync reads the red as a regression and
 # chases it.
 #
-# One gated set is reached on purpose: `mahbot-inference`'s twenty-two hand-run targets
+# One gated set is reached on purpose: `mahbot-inference`'s twenty-three hand-run targets
 # are behind that crate's `hand-run` feature so the routine run does not link
 # binaries that execute nothing, and `--features mahbot-inference/hand-run` below
 # is what keeps this whole-set run's coverage where it was.
@@ -736,7 +736,7 @@ lint: lint-features
     # `backend-tests`: the default test selection is a fast smoke set, and
     # `required-features` hides every gated target from `--all-targets` too —
     # without it they would not be type-checked by `just lint` at all. `hand-run`
-    # is the same for `mahbot-inference`'s twenty-two hand-run targets.
+    # is the same for `mahbot-inference`'s twenty-three hand-run targets.
     cargo clippy --all-targets --features backend-tests,hand-run -- -D warnings
 
 # Every member but the binding crates (`bindings_excl`), once per upstream sync
@@ -1564,6 +1564,20 @@ mahbot-wake-bench *ARGS:
 # per recording, each in its own process; writes TRANSCRIPTION-CORPUS.md.
 mahbot-transcription-corpus *ARGS:
     cargo run --release -p mahbot-inference --features bench --bin transcription-corpus -- {{ARGS}}
+
+# The one measurement of transcription accuracy: the wrong-word count of each source
+# in the models root's accuracy manifest, per piece aim, with each source's median
+# piece beside it. A measurement, not a gate — its number is what chooses
+# `CUT_SECONDS`. `MAHBOT_ACCURACY_AIMS`, `MAHBOT_ACCURACY_SHAPES` and
+# `MAHBOT_ACCURACY_SOURCES` select the arms and the sources; the shipped cut is always
+# the first arm, and an aim the ladder cannot serve is named and left out. The target's
+# other two ignored tests are the acceptance surfaces — every pinned recording keeps
+# being read, and an input shorter than the aim still returns its text — so they run
+# with the sweep and read those recordings again; name a test to run one alone, e.g.
+# `just mahbot-transcript-accuracy the_wrong_word`.
+mahbot-transcript-accuracy *ARGS:
+    cargo test --release -p mahbot-inference --features hand-run \
+        --test transcript_accuracy -- --ignored --nocapture --test-threads=1 {{ARGS}}
 
 # No other recipe compiles the bench target (whose `harness = false` means an
 # executing gate would run a measurement); the hand-run targets are also in
