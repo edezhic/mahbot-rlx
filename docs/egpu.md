@@ -1,5 +1,8 @@
 # External GPU over USB4 / Thunderbolt (`Device::Egpu`)
 
+> This fork does not build `rlx-egpu` and ships none of the `just`
+> recipes below; run the crate's own `cargo` command instead.
+
 How to build and use `rlx-egpu`, and how to build the DriverKit extension it
 talks to.
 
@@ -44,7 +47,7 @@ cargo test  -p rlx-egpu --all-features
 # through the runtime, registering Device::Egpu
 cargo build -p rlx-runtime --features egpu
 cargo build -p rlx --features egpu
-just test-egpu
+cargo test -p rlx-egpu --all-features
 ```
 
 The crate has no build script and needs no SDK. `dext` pulls `libc` for

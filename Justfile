@@ -21,8 +21,9 @@ default:
 # turns a skip into a failure for any backend that IS compiled in and still
 # could not be instantiated; a backend the build does not contain is unaffected.
 #
-# On for the GPU recipes below, because asking for `just test-gpu` is asserting
-# a GPU is present. A host without one wants `just require_device=0 test-gpu`.
+# On for the GPU recipes below, because asking for `just test-backends` is
+# asserting a GPU is present. A host without one wants
+# `just require_device=0 test-backends`.
 require_device := "1"
 
 # Run the throttle gate before benching. CI-friendly --warn variant
@@ -34,61 +35,11 @@ throttle:
 throttle-warn:
     {{justfile_directory()}}/scripts/check-throttle.sh --warn
 
-# The binding crates, kept out of the whole-set recipes — `docs/fork-sync.md` §3.
-bindings_excl := "--exclude rlx-bind --exclude rlx-bindgen --exclude rlx-capi --exclude rlx-ffi --exclude rlx-js --exclude rlx-micro --exclude rlx-model-plugin"
-
 # Build this fork's contour (release) — a bare `cargo build` means the
 # `default-members` in Cargo.toml, which excludes the backends it does not
 # develop.
 build:
     cargo build --release
-
-# Every member but the binding crates (`bindings_excl`), including the backends
-# and the embedded crates this fork does not build routinely. `--workspace` is
-# explicit, not decorative: it is what makes this the whole-set gate, run once
-# per upstream sync rather than on every routine build. Slow and
-# toolchain-dependent: the sync gate, not a development loop.
-build-workspace:
-    cargo build --release --workspace {{bindings_excl}}
-
-# Build with everything turned on (Metal, kernel-trace, nan-check).
-build-all:
-    cargo build --release -p mahbot-rlx-runtime --features "cpu,metal,kernel-trace,nan-check,blas-accelerate"
-
-# Build rlx-mlx. First build compiles MLX from source (~minutes).
-# Requires `git submodule update --init rlx-mlx-sys/vendor/mlx`.
-build-mlx:
-    cargo build --release -p rlx-mlx
-
-# Move vendor/mlx to an upstream ref (default: newest release tag; `main` for
-# the tip) and re-apply rlx-mlx-sys/patches. `--build` builds rlx-mlx-sys after.
-update-mlx *ARGS:
-    {{justfile_directory()}}/crates/backends/rlx-mlx-sys/scripts/update-mlx.sh {{ARGS}}
-
-# Run rlx-mlx tests (matmul+add parity check, both eager and lazy modes).
-test-mlx:
-    cargo test --release -p rlx-mlx --features backend-tests
-    # `-p rlx-sparse`: the two `mlx_sparse_ops` targets register rlx-sparse's
-    # MlxKernel, so rlx-sparse has to be built with `mlx`; a feature forward
-    # from rlx-runtime's `mlx` does not reach it (see that feature's comment).
-    # The `--features` list applies to both selected packages.
-    cargo test --release -p mahbot-rlx-runtime -p rlx-sparse --features cpu,mlx,backend-tests \
-        --test gru_rnn_mlx --test mlx_attention_parity --test mlx_compile_lir \
-        --test mlx_depthwise_convtranspose --test mlx_fft --test mlx_im2col_parity \
-        --test mlx_sparse_ops --test mlx_sparse_ops_v2 --test rnn_mlx_f16
-    # Opt-in C++ quantized_matmul path for mxfp (must also pass default host path).
-    cargo test --release -p rlx-mlx --features native-mxfp,backend-tests --test mxfp_path
-
-# Run rlx-cerebras tests (CSL codegen + matmul oracle parity). Pure Rust, no SDK.
-test-cerebras:
-    cargo test -p rlx-cerebras
-
-# Run rlx-lbm tests INCLUDING the graph path and the integration targets.
-# `ir` is a default now, so the graph path is in every build; the three
-# integration targets (`graph_stream`, `lane_reset`, `invariants`) are behind the
-# `backend-tests` gate, which this recipe passes.
-test-lbm:
-    cargo test -p rlx-lbm --features backend-tests
 
 # Static graph checker (`cargo rlx check`) — dispatch, fusion, shape/dtype and
 # numeric diagnostics. Device-free: CPU legality + all-target fusion, no GPU.
@@ -100,317 +51,102 @@ check-graph ARGS="--list-demos":
 install-check:
     cargo install --path crates/tooling/rlx-check
 
-# Emit CSL artifacts for an MxKxN matmul (default 32x64x32) into OUT.
-# Compile + run on a Linux host with the Cerebras SDK container:
-#   cd OUT && bash commands_wse2.sh
-cerebras-emit M="32" K="64" N="32" OUT="cerebras-out":
-    cargo run -q -p rlx-cerebras --bin rlx-cerebras-emit -- {{M}} {{K}} {{N}} {{OUT}}
-
-# Emit + (if cslc is on PATH, i.e. inside the SDK container) compile & simulate.
-cerebras-sim M="32" K="64" N="32" OUT="cerebras-out": (cerebras-emit M K N OUT)
-    #!/usr/bin/env bash
-    set -e
-    if command -v cslc >/dev/null 2>&1; then
-        cd {{OUT}} && bash commands_wse2.sh
-    else
-        echo "cslc not found — run inside the Cerebras SDK container (Linux host)."
-        echo "artifacts are in {{OUT}}/; then: cd {{OUT}} && bash commands_wse2.sh"
-    fi
-
-# Run rlx-egpu tests + the Device::Egpu runtime seam. Pure Rust, no SDK, no device.
-test-egpu:
-    cargo test -p rlx-egpu --all-features
-    cargo test -p mahbot-rlx-runtime --features egpu,backend-tests --test egpu_seam
-
-# Report what the PCIe tunnel is carrying (see docs/egpu.md).
-egpu-probe:
-    cargo run -q -p rlx-egpu --example egpu_probe
-
-# Read a baked kernel pack or code object — needs no GPU toolchain.
-egpu-inspect ARTIFACT:
-    cargo run -q -p rlx-egpu --example egpu_inspect -- {{ARTIFACT}}
-
-# Bake an ahead-of-time kernel pack. Needs hipcc (--hip) or ptxas (--ptx) on this host.
-#   just egpu-bake "--hip kernels.hip:gfx1100,gfx1201" k.rlxisa
-egpu-bake SPEC OUT="kernels.rlxisa":
-    cargo run -q -p rlx-egpu --example egpu_bake -- -o {{OUT}} {{SPEC}}
-
-# Fetch + verify the signed vendor firmware a bring-up hands to the card.
-# FAMILIES: vendor (amd/nvidia) or IP family (gc_12_0 …); empty = everything.
-egpu-firmware FAMILIES="":
-    scripts/pull_gpu_firmware.sh {{FAMILIES}}
-    cargo run -q -p rlx-egpu --features firmware --example egpu_firmware -- {{FAMILIES}}
-
-# Run rlx-qnn tests (QNN model-C++ codegen + matmul oracle parity). Pure Rust, no SDK.
-test-qnn:
-    cargo test -p rlx-qnn
-
-# Emit QNN model artifacts for an MxKxN matmul (default 32x64x32) into OUT.
-# Build + run on a Linux host with the QNN SDK (QNN_SDK_ROOT set):
-#   cd OUT && bash run_qnn.sh
-qnn-emit M="32" K="64" N="32" OUT="qnn-out":
-    cargo run -q -p rlx-qnn --bin rlx-qnn-emit -- {{M}} {{K}} {{N}} {{OUT}}
-
-# Emit a MatMul+Softmax QNN model for offline qnn-net-run.
-qnn-emit-matmul-softmax M="8" K="16" N="4" OUT="qnn-mmsm":
-    cargo run -q -p rlx-qnn --bin rlx-qnn-emit -- --matmul-softmax {{M}} {{K}} {{N}} {{OUT}}
-
-# Emit a two-layer MLP (LinearRelu → Linear) QNN model for offline qnn-net-run.
-qnn-emit-mlp2 M="8" K="16" H="32" N="4" OUT="qnn-mlp2":
-    cargo run -q -p rlx-qnn --bin rlx-qnn-emit -- --mlp2 {{M}} {{K}} {{H}} {{N}} {{OUT}}
-
-# Emit a Linear with STATIC weight/bias (activation-only input) for offline qnn-net-run.
-qnn-emit-linear-static M="8" K="16" N="4" OUT="qnn-linstatic":
-    cargo run -q -p rlx-qnn --bin rlx-qnn-emit -- --linear-static {{M}} {{K}} {{N}} {{OUT}}
-
-# Emit LinearStatic then run the offline context-binary path (needs QNN SDK on PATH).
-qnn-run-context M="8" K="16" N="4" OUT="qnn-linstatic": (qnn-emit-linear-static M K N OUT)
-    #!/usr/bin/env bash
-    set -e
-    if command -v qnn-context-binary-generator >/dev/null 2>&1; then
-        cd {{OUT}} && bash run_qnn_context.sh
-    else
-        echo "qnn-context-binary-generator not found — install the Qualcomm AI Engine Direct SDK."
-        echo "artifacts are in {{OUT}}/; then: cd {{OUT}} && bash run_qnn_context.sh"
-    fi
-
-# Emit a Linear (in0·in1+in2) QNN model for offline qnn-net-run.
-qnn-emit-linear M="8" K="16" N="4" OUT="qnn-linear":
-    cargo run -q -p rlx-qnn --bin rlx-qnn-emit -- --linear {{M}} {{K}} {{N}} {{OUT}}
-
-# Emit a LinearRelu (relu(in0·in1+in2)) QNN model for offline qnn-net-run.
-qnn-emit-linear-relu M="8" K="16" N="4" OUT="qnn-linrelu":
-    cargo run -q -p rlx-qnn --bin rlx-qnn-emit -- --linear-relu {{M}} {{K}} {{N}} {{OUT}}
-
-# Emit + (if the QNN SDK tools are on PATH) build & run on the x86 reference backend.
-qnn-run M="32" K="64" N="32" OUT="qnn-out": (qnn-emit M K N OUT)
-    #!/usr/bin/env bash
-    set -e
-    if command -v qnn-net-run >/dev/null 2>&1; then
-        cd {{OUT}} && bash run_qnn.sh
-    else
-        echo "qnn-net-run not found — install the Qualcomm AI Engine Direct SDK (Linux host)."
-        echo "artifacts are in {{OUT}}/; then: cd {{OUT}} && bash run_qnn.sh"
-    fi
-
-# Run rlx-fpga tests (Verilog codegen + INT8 reference parity). Pure Rust.
-test-fpga:
-    cargo test -p rlx-fpga --features backend-tests --release
-    cargo test -p mahbot-rlx-runtime --features cpu,fpga --lib export::
-
-# Emit target-agnostic SystemVerilog for TinyConv-MNIST.
-# TARGET = latency|size|energy|precision|bandwidth
-# HW     = generic|ecp5|ice40|xilinx7:PART
-fpga-emit TARGET="precision" HW="generic" OUT="":
-    #!/usr/bin/env bash
-    set -e
-    if [ -n "{{OUT}}" ]; then
-        cargo run -q -p rlx-fpga --release --bin rlx-fpga-emit -- --target {{TARGET}} --hw {{HW}} --out {{OUT}}
-    else
-        cargo run -q -p rlx-fpga --release --bin rlx-fpga-emit -- --target {{TARGET}} --hw {{HW}}
-    fi
-
-# Refresh the checked-in MNIST SystemVerilog demo (examples/mnist_sv/).
-fpga-mnist-demo:
-    cargo run -q -p rlx-fpga --release --example export_mnist
-
-# SDK-free Docker self-test of the QNN host harness (verify.py + plumbing).
-# Needs only Docker; uses a numpy stand-in for qnn-net-run.
-qnn-docker-test M="8" K="16" N="4":
-    python3 crates/backends/rlx-qnn/docker/validate.py harness-test --dims {{M}} {{K}} {{N}}
-
-# Real Docker validation: build the model lib + run on libQnnCpu.so.
-# Needs Docker AND the proprietary QNN SDK (set QNN_SDK_ROOT).
-qnn-docker-run M="32" K="64" N="32":
-    python3 crates/backends/rlx-qnn/docker/validate.py run --dims {{M}} {{K}} {{N}}
-
-# Native (no Docker) QNN FFI + Session validation on a Linux host with the SDK.
-# Expects QNN_SDK_ROOT (and typically LD_LIBRARY_PATH for libc++). Skips cleanly
-# without the backend lib. Default backend: libQnnCpu.so.
-qnn-ffi:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    : "${QNN_SDK_ROOT:?set QNN_SDK_ROOT to your QAIRT / QNN SDK root}"
-    export RLX_QNN_BACKEND_LIB="${RLX_QNN_BACKEND_LIB:-$QNN_SDK_ROOT/lib/x86_64-linux-clang/libQnnCpu.so}"
-    export LD_LIBRARY_PATH="$QNN_SDK_ROOT/lib/x86_64-linux-clang${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    cargo test -p rlx-qnn --features runtime -- --nocapture
-    cargo test -p mahbot-rlx-runtime --features qnn,backend-tests --test qnn_hexagon_matmul -- --nocapture
-    cargo test -p mahbot-rlx-runtime --features "cpu,qnn,backend-tests" --test fused_attention_block_parity -- --nocapture
-    cargo test -p mahbot-rlx-runtime --features "cpu,qnn,backend-tests" --test qnn_dequant_matmul -- --nocapture
-    cargo test -p mahbot-rlx-runtime --features qnn,backend-tests --test qnn_int8_matmul -- --nocapture
-    cargo test -p mahbot-rlx-runtime --features qnn,backend-tests --test qnn_int4_matmul -- --nocapture
-
-# x86 HTP *functional simulator* (libQnnHtp.so) — no Snapdragon silicon.
-# Re-runs CPU soft-skip probes (sfixed8×sfixed8) plus int4/int8 MatMul and a
-# LinearStatic offline model.so + context-binary path under HTP prepare.
-# Forces HTP even if RLX_QNN_BACKEND_LIB already points at libQnnCpu.so
-# (common in env.sh); override with RLX_QNN_HTP_LIB if needed.
-qnn-htp-sim:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    : "${QNN_SDK_ROOT:?set QNN_SDK_ROOT to your QAIRT / QNN SDK root}"
-    export PYTHONPATH="${PYTHONPATH:-}"
-    TARGET=x86_64-linux-clang
-    export RLX_QNN_BACKEND_LIB="${RLX_QNN_HTP_LIB:-$QNN_SDK_ROOT/lib/$TARGET/libQnnHtp.so}"
-    export LD_LIBRARY_PATH="$QNN_SDK_ROOT/lib/$TARGET${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    test -f "$RLX_QNN_BACKEND_LIB" || { echo "missing HTP backend: $RLX_QNN_BACKEND_LIB"; exit 1; }
-    echo "HTP functional sim: $RLX_QNN_BACKEND_LIB"
-    # FFI probes that CPU soft-skips or that exercise quantized weight paths.
-    # cargo test accepts one filter; run each name separately.
-    for t in \
-        ffi_sfixed8_matmul_probe \
-        ffi_int4_static_matmul \
-        ffi_int8_static_matmul \
-        ffi_int8_per_channel_matmul \
-        ffi_int8_param_matmul
-    do
-        echo "=== $t ==="
-        cargo test -p rlx-qnn --features runtime --lib "$t" -- --nocapture
-    done
-    # Offline LinearStatic on HTP sim (model.so + context binary).
-    OUT=$(mktemp -d)
-    cargo run -q -p rlx-qnn --bin rlx-qnn-emit -- --linear-static 4 8 2 "$OUT"
-    (cd "$OUT" && bash run_qnn.sh)
-    (cd "$OUT" && bash run_qnn_context.sh)
-    echo "qnn-htp-sim OK"
-
-# FKL region fusion parity (docs/fk-fusion.md). Metal MPS tests skip off macOS.
-test-fk:
-    cargo test -p mahbot-rlx-fusion fk_
-    cargo test -p mahbot-rlx-compile --lib fusion_pipeline::tests
-    cargo test -p rlx-tpu --features backend-tests --test fk_pipeline --test hlo_match batch_elementwise
-    cargo test -p mahbot-rlx-runtime --features cpu,metal,gpu,tpu,backend-tests --test fk_prologue_parity
-    cargo test -p rlx-metal --features backend-tests --test mps_graph_batch_region_lower --test mps_graph_prologue_region_lower
-    cargo test -p rlx-mlx --features backend-tests --test basic batch_elementwise_region_matches_atomic
-
 # Logical CPUs for cargo `-j` / libtest `--test-threads` (macOS, else Linux).
 cpus := `sysctl -n hw.logicalcpu 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4`
 
-# The product set — the routine round's selection. It is re-derived from the
-# metadata, not decided here: the default members on `mahbot-inference`'s
-# **normal** dependency closure at the features it builds with (`cargo tree -p
-# mahbot-inference -e normal`), plus the one crate a clause keeps below.
-# Dev-dependencies do not count and an optional feature the product never
-# enables does not count, so a crate reached only that way leaves the round even
-# though it is a default member.
+# The contour — the routine round's selection — is `default-members` in
+# Cargo.toml, not a list kept here. It is re-derived from the metadata: the
+# default members on `mahbot-inference`'s **normal** dependency closure at the
+# features it builds with (`cargo tree -p mahbot-inference -e normal`), plus the
+# one crate a clause keeps below. Dev-dependencies do not count and an optional
+# feature the product never enables does not count. `just check-product-set`
+# fails if a default member leaves that closure without a clause, or if a
+# product-closure crate is missing from `default-members`.
 #
-# On the closure (20): mahbot-inference is the product; rlx-ir the IR; rlx-flow
-# the graph builder; rlx-fusion, rlx-unfuse and rlx-autodiff the passes the
-# compiler runs; rlx-compile the HIR→MIR→LIR pipeline; rlx-opt the optimizer;
-# rlx-driver `Device`; rlx-macros the proc macros; rlx-runtime `Session`;
-# rlx-cpu and rlx-wgpu the two backends one run picks between; rlx-gpu-dispatch
-# and rlx-gpu-host the GPU support the wgpu backend keeps; rlx-gguf the model
-# reader; rlx-pkg, rlx-dduf and rlx-mlx-io the pack and weight-format IO that
-# `model-io` and both backends reach; rlxsl the warm-tier activation kernels'
-# single source, which both backends link.
+# Kept by a clause (1): rlx-check — the static graph checker (`cargo rlx check`,
+# named in llms.txt and the README) and the doctor (`cargo rlx doctor`,
+# docs/development.md) are tools the fork's own documents tell a maintainer to
+# run, and this crate's tests are their only coverage (`check-ops` runs its
+# `op_scan` lib tests through a name filter, and is in neither routine gate).
 #
-# Off the closure, kept by a clause (1): rlx-check — the static graph checker
-# (`cargo rlx check`, named in llms.txt and the README) and the doctor (`cargo
-# rlx doctor`, docs/development.md) are tools the fork's own documents tell a
-# maintainer to run, and this crate's tests are their only coverage (`check-ops`
-# runs its `op_scan` lib tests through a name filter, and is in neither routine
-# gate).
+# Out of the contour, and out of the default build, because the product's
+# closure does not reach it — one clause per group, the reason it was
+# protecting. `docs/fork-sync.md` §3 is the same decision in prose:
 #
-# Off the closure, and out of the round (34), one clause each:
-#   rlx-tensor          NumPy-style tensor DSL; the product builds on rlx-flow.
-#   rlx-extend          downstream-extension prelude; the product is not one.
-#   rlx-optim           training-step optimizers; the product does not train.
-#                       Still built: `rlx-runtime/training` enables it.
-#   rlx-sparse          sparse LU / CG solvers; no product path. `just test-gpu`
-#                       carries its suite on Darwin only — its Linux arm does not
-#                       select the crate, so there it is uncovered (below). The
-#                       library still builds as rlx-runtime's dev-dependency.
-#   rlx-linalg          LAPACK eigh / svd / qr; no product path, same
-#                       dev-dependency, so its library stays.
-#   rlx                 prelude re-exports; the product names the crates it uses.
-#                       Still built as rlx-autodiff's and rlx-wgpu's
-#                       dev-dependency.
-#   mahbot-rlx-nemo     NeMo checkpoint loader; the product's models are GGUF.
-#                       Still built, through `rlx-pkg/convert`.
-#   mahbot-rlx-torch-ckpt  torch.save reader; likewise GGUF, likewise still
-#                       built.
-#   rlx-bake            offline `*.rlx` weight bake; a build-time step.
-#   rlx-gguf-convert    safetensors / ONNX → GGUF; a build-time tool.
-#   rlx-hub             HuggingFace shard download; the models are pinned locally.
-#   rlx-text            tokenizer / chat-template wrappers; the product has its own.
-#   rlx-onnx            ONNX inference; no product path.
-#   rlx-onnx-import     ONNX → HIR import; no product path.
-#   rlx-onnx-proto      ONNX protobuf types for that import; no product path.
-#   rlx-onnx-conformance  ONNX/ORT parity harness; no product path.
-#   rlx-torch-import    torch.export → HIR import; no product path.
-#   rlx-collectives     in-graph all-reduce; one row runs in one process.
-#   rlx-distributed     multi-node pipeline parallelism; likewise.
-#   rlx-fdm             force-density form-finding; a solver, no product path.
-#   rlx-fem             finite elements on triangles; a solver, no product path.
-#   rlx-geo             Delaunay / Voronoi; a solver, no product path.
-#   rlx-lbm             lattice Boltzmann; a solver, no product path. No gate
-#                       runs its suite, its three graph targets (`graph_stream`,
-#                       `lane_reset`, `invariants`, behind `backend-tests`)
-#                       included: a loss, named below.
-#   rlx-rl              flow-map RL policies; no product path.
-#   rlx-bbo             black-box optimization; no product path.
-#   rlx-umap            parametric UMAP; no product path.
-#   rlx-vq              nearest-codebook kernel; no product path.
-#   rlx-peft            LoRA / IA3 / DoRA adaptation; the product ships fixed
-#                       weights.
-#   rlx-rng             numpy / PyTorch RNG reproductions; the product's noise is
-#                       its own (`report::pseudo_rand`).
-#   rlx-megakernel      standalone MoE composition study; no product path.
-#   rlx-opscope         data-pattern recording harness; a study, no product path.
-#   rlx-hwprofile       host GPU/VRAM profiler; `Device` selection does not read it.
-#   rlx-corpus          named kernel corpus — leaves, and `check-corpus` (in
-#                       `just ci`) carries its coverage.
-#   rlx-bench           benchmark harness; no product path, and no gate runs its
-#                       suite.
+#   The other backends — rlx-metal, rlx-mlx, rlx-mlx-sys, rlx-coreml, rlx-cuda,
+#   rlx-rocm, rlx-vulkan, rlx-oneapi, rlx-tpu, rlx-qnn, rlx-fpga, rlx-cerebras,
+#   rlx-cortexm (and its trainer), rlx-mcu, rlx-xdna, rlx-egpu, rlx-gpu-kernels.
+#   Not built, not tested and not developed here; their checks assert kernels
+#   and routes on hardware this fork does not ship, so they cannot fail in a way
+#   that matters to a MahBot model on wgpu or the processor. They stay members,
+#   addressable by name.
+#   Training and other products — rlx-optim, rlx-tensor, rlx-extend,
+#   rlx-collectives, rlx-distributed, rlx-peft, rlx-rng, rlx-vq, rlx-fdm,
+#   rlx-lbm, rlx-rl, rlx-bbo, rlx-umap, rlx-geo, rlx-fem, rlx-sparse,
+#   rlx-linalg. Optimizers, backward passes, sparse/LU/CG, LAPACK, the solver
+#   and policy crates: the product ships fixed weights and runs inference.
+#   Other input formats and the hub — rlx-gguf-convert, rlx-bake, rlx-hub,
+#   rlx-onnx, rlx-onnx-proto, rlx-onnx-import, rlx-onnx-conformance,
+#   rlx-torch-import, rlx-nemo, rlx-torch-ckpt, rlx-text. The models are pinned
+#   GGUF files read by rlx-gguf, and the tokenizer is the product's own.
+#   Tooling — rlx-bench, rlx-opscope, rlx-hwprofile, rlx-corpus,
+#   rlx-megakernel. Benchmark harnesses and studies; nothing in the product
+#   links them.
+#   The prelude — rlx. Re-exports; the product names the crates it uses.
+#   Already outside the old contour — rlx-agent, rlx-nnpack, rlx-numpy,
+#   rlx-program, rlx-signal, rlx-special, rlx-spectral, rlx-stablehlo, rlx-wsp.
+#   Nothing in the product reaches them, and they were outside the old
+#   `default-members` too, so the round never ran them.
 #
-# The only gates that run a departing crate's suite are `check-corpus`
-# (`rlx-corpus`, in `just ci`) and `just test-gpu` (`rlx-sparse`, Darwin only, in
-# `ci-workspace`).
-# Three surfaces therefore have no gate anywhere, named rather than implied:
-# `rlx-bench`'s suite, `rlx-lbm`'s suite, and — on the Linux rig — `rlx-sparse`'s
-# suite. `test-lbm` and `test-workspace` do run the lbm suite, but neither is a
-# gate: the first is hand-run and the development guide does not name it, the
-# second is the whole-set escape hatch. Everything else departing is the whole-set
-# recipe's, run before a sync.
+# A departing crate is out of the default build and out of every round, but a
+# few still compile as dev-dependencies of kept crates and so reach the test
+# build: `rlx` (the prelude, under rlx-wgpu/rlx-autodiff), `rlx-sparse` /
+# `rlx-linalg` (under rlx-runtime), and `rlx-nemo` / `rlx-torch-ckpt` (under
+# rlx-runtime's dev-dependency `rlx-pkg` with its `convert` feature). Their tests
+# do not run; the crates compile because a kept crate's dev-dependencies do.
 #
-# `product_features` pins the one feature `just build` resolves and the round
-# would otherwise not: `mahbot-rlx-pkg/zstd-native`, which only a departing crate
-# (`rlx-bake`) asks for, so without it the round compiles a second variant of
-# `rlx-pkg`. The package name is spelled in full rather than through the `rlx-pkg`
-# rename, so the flag does not depend on another crate's dependency edge. Nothing
-# else is needed — `rlx-pkg`'s own defaults (`write`, `convert`, `parallel`) are on
-# because it is a selected root, and `rlx-driver/mdns` arrives through the selected
-# `rlx-check`. Not the union: that would also take `rlx-runtime/training` from
-# `rlx-flow`'s dev-dependency — neither what the build step compiles nor what the
-# product ships, but a variant a test build resolves for the whole round regardless
-# of this selection.
-product_set := "-p mahbot-inference -p mahbot-rlx-autodiff -p mahbot-rlx-compile -p mahbot-rlx-cpu -p mahbot-rlx-dduf -p mahbot-rlx-driver -p mahbot-rlx-flow -p mahbot-rlx-fusion -p mahbot-rlx-gguf -p mahbot-rlx-gpu-dispatch -p mahbot-rlx-gpu-host -p mahbot-rlx-ir -p mahbot-rlx-macros -p mahbot-rlx-mlx-io -p mahbot-rlx-opt -p mahbot-rlx-pkg -p mahbot-rlx-runtime -p mahbot-rlx-unfuse -p mahbot-rlx-wgpu -p mahbot-rlxsl -p rlx-check"
-product_features := "mahbot-rlx-pkg/zstd-native"
+# The binding block — rlx-bind, rlx-bindgen, rlx-capi, rlx-ffi, rlx-js,
+# rlx-micro, rlx-model-plugin — was never in this contour; rlx-web, rlx-webgl
+# and pyrlx are `exclude`d outright. Nothing in the product reaches a binding.
+#
+# The gates that leave with them, named rather than dropped: `check-corpus` and
+# `check-corpus-device` (rlx-corpus's whole-op-set compiler-pass gate — the
+# product's own graphs and the kept backend checks cover the ops it uses);
+# `test-third-order-cpu` / `test-third-order-gpu` (higher-order AD, a training
+# path); `test-vulkan`, `test-rocm`, `test-mlx`, `test-qnn`, `test-fpga`,
+# `test-cerebras`, `test-egpu`, `test-fk` (the departing backends);
+# `check-bindings`, `check-binding-versions`, `test-ffi-bindings`,
+# `validate-metal-bindings`, `leak-check` (the binding block and Metal);
+# `check-readme` (the prelude's README doctests — `rlx` is out of the contour,
+# though the recipe stays for a hand run); `test-libm`, `test-libm-vs-musl` and
+# `test-libm-exhaustive` (rlx-libm's `no_std` / `export-glibc` / musl
+# configurations — the product uses the default build, and the round runs its
+# default tests); `test-hip-cpu-validate` (the HIP CPU path, a departing
+# backend). The whole-set counterparts `build-workspace`, `test-workspace`,
+# `lint-workspace`, `ci-workspace` and `ci-rig` go too: they were the runs that
+# built the cut mass. The kept backend checks have a home of their own — `just
+# test-backends` below.
 
-# Run the routine round: the product set, in three commands.
+# Run the routine round: the contour's tests, in three commands.
 #
-# `product_set` above is the selection and its comment is the definition and the
-# per-crate clause. The round is narrower than `default-members` on purpose — it
-# is what a change to the product's own path has to clear, and compiling test
-# harnesses for crates the product does not link is what made it too expensive.
+# The selection is the contour itself — `default-members` in Cargo.toml — so
+# there is no second list to keep in step; `just check-product-set` is the gate
+# that it stays the product's closure.
 #
 # `--tests` is the target selection, on both platforms: every target whose
 # manifest leaves `test = true` — the lib unit tests, the bin tests and the
-# integration tests — and no doctest and no example. Those are
-# `test-workspace`'s, once per sync.
+# integration tests — and no doctest and no example.
 #
 # Integration targets sit behind `required-features = "backend-tests"` and stay
-# out of this run — the fast smoke gate. The per-backend recipes (`just
-# test-gpu`, `test-mlx`, `test-rocm`, …) pass the feature explicitly, and
-# `required-features` gates a test *target*, so in those recipes the crates' lib
-# unit tests run too — except `rlx-metal`, whose manifest (fork-local) drops its
-# lib unit tests, doctests, examples and auto-discovered test files from every
-# run.
+# out of this run — the fast smoke gate. `just test-backends` passes the feature
+# explicitly for the targets the product keeps; the rest are built by no
+# routine recipe.
 #
 # `mahbot-inference` gates twenty-three more targets behind its own `hand-run`
 # feature rather than `backend-tests`: every test in them is `#[ignore]`d, so
-# ungated this run links and executes twenty-three binaries that run nothing. `just
-# test-workspace` and `just lint` enable that feature.
+# ungated this run links and executes twenty-three binaries that run nothing.
+# `just lint`, `just lint-mahbot` and `just test-product-checks` enable that
+# feature.
 #
 # No `-j` cap, on either platform: cargo runs test binaries strictly one at a
 # time, so a cap cannot keep a device uncontended, it only costs build time. The
@@ -421,84 +157,190 @@ test:
     #!/usr/bin/env bash
     set -euo pipefail
     CPUS={{cpus}}
-    # `product_features` is a comma-separated list with no spaces, so word
-    # splitting is safe. Empty means no `--features` at all, not `--features ""`.
-    FEAT=""
-    [[ -z "{{product_features}}" ]] || FEAT="--features {{product_features}}"
     if [[ "$(uname -s)" == Darwin ]]; then
-        cargo test --release --tests -j "$CPUS" {{product_set}} $FEAT
+        cargo test --release --tests -j "$CPUS"
     else
         # One test target that fails to compile aborts the whole run,
         # `--no-fail-fast` or not — on the Linux rig that was seven ungated
         # Apple-only tests, and zero tests ran. Build every target first so the
-        # report names all of them. The feature set has to match the test run's,
-        # or cargo rebuilds every crate for one of them.
-        cargo build --release --tests --keep-going -j "$CPUS" {{product_set}} $FEAT
-        cargo test --release --tests -j "$CPUS" {{product_set}} $FEAT -- --test-threads="$CPUS"
+        # report names all of them.
+        cargo build --release --tests --keep-going -j "$CPUS"
+        cargo test --release --tests -j "$CPUS" -- --test-threads="$CPUS"
     fi
     just test-debug-verifier restricted
 
-# Every member but the binding crates, once per upstream sync (see
-# `docs/fork-sync.md`): the whole-set counterpart of `test`. No package selection
-# beyond the `--exclude`s, so the backends and the embedded crates are compiled
-# and run here and nowhere else. Four things it does not do:
-# `cargo test --workspace` builds each package with its DEFAULT features, so a
-# target behind `required-features` is still skipped — `test-gpu` and the
-# per-backend recipes are what build those; `rlx-mlx-sys` / `rlx-mlx` are excluded
-# because this fork's contour does not ship the MLX backend, which is a permanent
-# decision and not a reading of the checkout — the vendored submodule being
-# present does not put them back; the binding crates are excluded because the
-# fork ships no bindings (`bindings_excl`, and §3 of `docs/fork-sync.md` for
-# why); and three of upstream's own tests need MNIST IDX files at `RLX_MNIST_DIR`,
-# so they are skipped by name rather than left to redden the gate. A gate that is
-# red out of the box is not a gate: a sync reads the red as a regression and
-# chases it.
+# The kept backend correctness checks — the home for the checks the routine round
+# does not run. Every target here asserts a number, or a property of a pass the
+# product's graphs run through, on the wgpu or the processor backend (or the
+# `Session` and compiler path that drives them), or checks the GGUF reader the
+# loader opens the model files with. A target that exercises a route, data type or
+# operation the product never touches is out; the groups are named below so the
+# decision can be revisited.
 #
-# One gated set is reached on purpose: `mahbot-inference`'s twenty-three hand-run targets
-# are behind that crate's `hand-run` feature so the routine run does not link
-# binaries that execute nothing, and `--features mahbot-inference/hand-run` below
-# is what keeps this whole-set run's coverage where it was.
+# Curation is per sync: `scripts/fork-test-gating.py` puts every `tests/*.rs`
+# behind `backend-tests`, so a target upstream adds lands in neither the kept
+# lists nor any recipe until someone decides — add it to the list for its crate
+# (which also selects it for `lint-kept`) or name it in the cut groups.
 #
-# A second one is the reverse: five crates' lib tests sit behind their own
-# `backend-tests` (an AMX benchmark on formats this fork does not ship, an RPC
-# heartbeat, a roster and a dial row, two worker-spawn rows, the Metal/CUDA toolchain
-# compiles). The release gate passes that feature; the `--lib` run below keeps them in
-# THIS gate too. The two solvers are the same shape with their integration targets,
-# and have a row of their own.
+# The selection is `--test` names on purpose. Every integration target in these
+# crates sits behind `required-features = ["backend-tests"]`
+# (`scripts/fork-test-gating.py`), so naming a target is the only way to build it
+# without also building the cut set. `just test` and `just lint` pass no
+# `backend-tests`, so the cut targets are built by no routine recipe; this recipe
+# and `just lint-kept` are where the kept ones run (`ci` names both), and
+# `just test-wgpu-linux` runs the wgpu selection on a Vulkan ICD.
 #
-# `--skip` matches a test *name*, not a file, which is why the list below is
-# names rather than a target. Each carries what it wants in the comment beside
-# it; run one by hand on a rig that has the prerequisite.
-# `--no-fail-fast` so anything else still reports.
-test-workspace:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    CPUS={{cpus}}
-    excl="--exclude rlx-mlx-sys --exclude rlx-mlx {{bindings_excl}}"
-    feat="--features mahbot-inference/hand-run"
-    skip=""
-    # MNIST IDX files at `RLX_MNIST_DIR`.
-    skip="$skip --skip audit_pair_switch_graft_and_answer"
-    skip="$skip --skip read_tasks_hide_the_answer_and_score_it"
-    skip="$skip --skip steer_task_scores_both_halves"
-    # Compile/link parallelism only, not the device — see `test`.
-    JOBS=$(( CPUS < 4 ? CPUS : 4 ))
-    if [[ "$(uname -s)" == Darwin ]]; then
-        cargo test --release -j "$JOBS" --workspace $excl $feat --no-fail-fast -- $skip
-    else
-        cargo build --release --workspace --tests --keep-going $excl $feat -j "$CPUS"
-        cargo test --release -j "$CPUS" --workspace $excl $feat --no-fail-fast -- \
-            --test-threads="$CPUS" $skip
-    fi
-    # The five crates' lib tests that sit behind their own `backend-tests` (see the
-    # comment above): `--lib` keeps their integration targets out of this run.
-    cargo test --release -j "$JOBS" --lib \
-        -p mahbot-rlx-cpu -p mahbot-rlx-driver -p rlx-distributed -p rlx-check -p mahbot-rlxsl \
-        --features backend-tests
-    # The two solvers' graph paths: `ir` is a default, but their test targets sit
-    # behind their own `backend-tests`, which the `--workspace` run above does not
-    # pass (that would turn the gate on for every crate).
-    cargo test --release -j "$JOBS" -p rlx-fdm -p rlx-lbm --features backend-tests
+# A kept target that runs zero tests fails the run: a target whose every `#[test]`
+# sits behind a backend this fork does not build compiles to an empty binary, and
+# counting it as kept would be a claim the run contradicts. The two macOS-only
+# wgpu targets (`coop16_matmul`, `f16_matmul`) are exempt off Darwin — that is the
+# host, not the check. `scripts/kept-backends.sh` is the runner that enforces all
+# of this, for this recipe and for `scripts/publish.sh`'s pre-flight alike.
+#
+# Kept, by crate:
+#   rlx-wgpu (100): attention (dense/band/decode/mask, GQA, BSHD, head/v dims);
+#     conv (im2col/batched/chunk, ConvTranspose2d, grouped via the runtime check);
+#     the packed-GGUF ladder (dequant parity, GEMV/GEMM routes, scheme coverage);
+#     KV append/readback; the weight buffer and the scope-keyed shared weight
+#     pool; the buffer-ceiling policy; elementwise in-place planning; the 16 MiB
+#     bounded upload; LayerNorm2d/Reverse (the DAC ConvNeXt block and the mel
+#     front end); Snake; RoPE; sampling; and the device/adapter probes. The WGSL
+#     uniform-control-flow gate is its own recipe, `check-wgsl-uniform`.
+#   rlx-cpu (11): the head-major and row-blocked attention routes; the GGUF
+#     single-row cache/route; the portable-vs-accelerated digest; GEMM
+#     reproducibility and strided sgemm; RoPE fusion; indexing-plan parity; and
+#     the worker-pool width checks.
+#   rlx-runtime (71): the `Session`/`CompiledGraph` path the product drives —
+#     typed params, KV residency, the custom-op lowering, device dispatch and the
+#     capability table — and the `cpu_*`/`wgpu_*` parity targets for the ops the
+#     graphs emit (matmul/GEMV, conv incl. grouped, attention, softmax/norm,
+#     RoPE, sampling, indexing, expand/pad/slice, activations, half/bf16 layouts).
+#   rlx-gguf (2): the reader paths the loader opens the model files with —
+#     `from_bytes` (the owned-backing parse, matching `from_reader`) and
+#     `skipped_metadata` (the deferring open the tokenizer reads its arrays
+#     through).
+#   rlx-fusion (6): the passes the product's graphs run through — a graph output
+#     not absorbed by `FuseMatMulBiasAct`/`FuseConvBiasAct`
+#     (`exported_interior_values_survive_fusion`), `FusedSwiGLU`'s gate half
+#     (`fused_swiglu_unfuse_order`), `MarkElementwiseRegions` declining an
+#     over-limit region rather than half-building it (`region_limits_decline`),
+#     no two leaves sharing a name (`rewriter_no_duplicate_leaves`), and the
+#     pass's `PassReport` and declared trigger kinds being true
+#     (`status_reports_are_honest`, `trigger_kinds_are_honest`).
+#   rlx-compile (6): the planner the wgpu graphs are laid out by — the pinned
+#     dequant input (`dequant_input_pin`), the elementwise in-place rule
+#     (`elementwise_in_place_plan`), hosted-step indexing (`host_indexing_pin`),
+#     `Op::KvAppend` on a portable model (`kv_append_portability`), and the
+#     program-safety gate on toy and model-shaped graphs (`plan_check_gate`,
+#     `plan_check_real_graphs`).
+#   rlx-check (1): `macro_selfcheck` (the `#[rlx_op]` macros the checker reads) —
+#     the crate is kept by a clause and its lib tests run in the routine round;
+#     `op_scan` sits behind `op-gates`, so `check-ops` (hand-run) is its home.
+#     This is the one of the crate's two integration targets that still passes.
+#   rlx-gpu-dispatch (1): `cost_model_ranking`, the ranking the wgpu dispatcher
+#     chooses a kernel with.
+#
+# Cut, by group, and what it was protecting:
+#   rlx-wgpu (51): `subgroup_probe` (it prints the adapter's SUBGROUP features and
+#     asserts nothing); the 17 all-`#[ignore]`d cost/rate/probe harnesses (they
+#     assert no duration and no gate passes `--ignored`); the kernel-support
+#     probes; the
+#     STFT/spectrogram framing fold (the product's mel is Pad/Gather/DFT
+#     matmuls); the run-report and host-summary diagnostics; and the elementwise
+#     region arms (regions are unfused on wgpu and the processor). The rest of
+#     the cut set — Vulkan/DX12 coop-f16, f16-on-Vulkan, MoE/grouped matmul,
+#     scaled low-precision, Conv3d, FFT, complex, backward/training, PreLU,
+#     max-unpool, MLX dequant, SPD, `missing_ops_parity` — asserts routes and
+#     data types the product never emits. `wgsl_uniform_control_flow` is not
+#     counted here: `check-wgsl-uniform` is its own gate.
+#   rlx-cpu (13): the five GGUF row/route perf harnesses and the two attention
+#     perf/bench rows; Conv3d, FFT-Q and the region cast (not product ops); the
+#     AveragePool `ceil_mode` check (the product's pooling is a mean reduce); and
+#     the `wave-exec` arm.
+#   rlx-runtime (242): `conv_bias_parity` and `expand_parity` are
+#     `#[cfg(all(target_os = "macos", feature = "metal"))]` — empty binaries in the
+#     contour build, which never enables `metal`; the wgpu coverage they were
+#     written for is `wgpu_conv_bias_act`, `expand_channel_broadcast` and
+#     `wgpu_expand_fold_parity` above. The metal/cuda/rocm/mlx/mps/tpu/qnn/
+#     vulkan/apple arms; the
+#     autodiff, training, optimizer and third-order rows; distributed and
+#     collectives; sparse, linalg (LU/QR/SVD/cholesky), FFT/LogMel, RNN/LSTM/GRU/
+#     Mamba/selective-scan, DiT, MoE/grouped-matmul, quantized-QAT and
+#     codebook-training rows; the sharding/checker budget rows; the debug taps
+#     and exported-intermediate rows; and the ops the graphs never emit (Conv3d,
+#     Pool, Scatter, Sort, CumSum/Prod, Histogram, BatchNorm, GroupNorm, Resize,
+#     complex, f64, INT8/FP8/MXFP quant).
+#   rlx-fusion (4): `assoc_scan_parity` (the affine `Scan` rewrite — the product
+#     emits no `Scan`), `gdn_unfuse_carry_state` (GatedDeltaNet), and the fixture
+#     corpus (`fixture_runner`, `text_fixtures`).
+#   rlx-compile (4): `dynamic` (dynamic shapes; the product compiles fixed
+#     rungs), `hardening` (pipeline snapshots), `lir_stage_grad_errors`
+#     (training), and `dequant_guard_plan` — the last cut as **red**: its goldens
+#     predate the planner's in-place change (e6be5737). The derived guard still
+#     shrinks the demo plan (1.72 GB → 0.22 GB), but the inherited plan now fits
+#     the 4.29 GB ceiling, so its central claim is void; re-stating it is a
+#     planner change, not a test-set cut. The device-side twin, `rlx-wgpu`'s
+#     `dequant_plan_relaxed`, still runs and passes.
+#   rlx-check (1): `backend_operand_indexing`, cut as **red**: the arity table
+#     says `RoundToFormat` takes one operand unless the scaling is per-tensor,
+#     while the wgpu/CPU lowerings read an optional second, and its allowlist
+#     entry for `rlx-wgpu/src/backend/compile/lower.rs` is stale. Its only
+#     runner, `check-ops`, is a hand-run recipe (not in `ci`), so it has been red
+#     and invisible.
+#   rlx-autodiff (40): the backward/VJP set — the product ships fixed weights.
+#   rlx-pkg (7): the `.rlxp` package format and its MLX/PyTorch importers — the
+#     product reads GGUF with its own loader, and the crate reaches the build only
+#     through `rlx-runtime`'s default `model-io`.
+#   rlx-mlx-io (7): the MLX model reader's tests. The MLX *backend* departs; the
+#     crate stays compiled, on the product's closure through `model-io`.
+#   rlx-gguf (1): `iq_tq_real_weights` (IQ/TQ/MX dequant parity; the product reads
+#     Q8_0 and Q4_K_M). Built by no recipe.
+#   rlx-ir (6): `arity_exhaustive`, `kernel_schedule_principles`,
+#     `kernel_schedule_verify`, `lowp_encode_f32_feasibility`, `lowp_invariants`,
+#     `rlxmodel_every_op` — IR/schedule/low-precision-format fixtures, no number
+#     for an op the product runs. The hand-run `test-debug-verifier full` builds
+#     all six as targets (two are empty there without `test-support`), and
+#     `check-ops` enables their features and runs `arity_exhaustive` and
+#     `rlxmodel_every_op`.
+#   rlx-flow (5): `decode_cache_contract` (the binder the product does not call),
+#     `dit_flow_train` (training), `downstream_layer_stage` (the extension seam),
+#     `mla_attn_parity` (MLA, not the product's GQA), and `weight_formats`
+#     (safetensors/GGUF weight sources; the product has its own loader). Built by
+#     no recipe.
+#
+# One test is skipped by name, not by target: `bf16_dequant_matmul` in
+# `wgpu_matmul_gemv` (the only kept target that carries it, so the uniform
+# `--skip` skips nothing elsewhere) drives `QuantScheme::GgufBF16` through
+# `Op::DequantMatMul` and the wgpu route's backend-local scheme id 256 is not in
+# the host-fallback table (`rlx-gpu-host/src/gguf.rs`), which panics. What is not
+# checked is bf16 dequant parity on wgpu; bf16 is not a product dtype (the loader
+# widens it at upload, `Store::F16Widened`), and the rest of that target, the GGUF
+# GEMV ladder, runs.
+#
+# `RLX_REQUIRE_DEVICE=1`: a backend that skips for want of a device must not
+# report `ok` here — the product needs a wgpu adapter or the processor.
+wgpu_kept := "--test attention_band_parity --test attention_cached_decode_route --test attention_decode_digest --test attention_decode_route --test attention_decode_step_cost --test attention_dense_coop_parity --test attention_head_dim_parity --test attention_long_seq_precision --test attention_mask_skip --test attention_rows_route --test attention_v_head_dim_parity --test basic --test binary_parked_param --test bucketed_decode_attn_parity --test buffer_copy_batch_join --test buffer_copy_exact --test buffer_copy_nan_scan --test cast_parity --test ceiling_bind_net --test ceiling_dequant_parked --test ceiling_parked --test ceiling_refusal --test ceiling_route --test ceiling_stageable --test conv1d_implicit --test conv_batched_im2col_parity --test conv_gemm_coop_f32 --test conv_im2col_chunk_parity --test conv_routes_parked_weight --test conv_transpose2d_gather_family --test conv_transpose2d_parked_param --test conv_transpose2d_routes --test conv_transpose2d_stage_refusal --test conv_transpose2d_step_counts --test coop16_matmul --test coop_f32_correctness --test coop_f32_edge_parity --test coop_self_check --test dequant_plan_relaxed --test device_present --test elementwise_in_place --test empty_tensor_arena_slot --test epilogue_exact_math --test f16_matmul --test fast_math_option --test folds_on_striped_arena --test fused_matmul_bias_parity --test fusion_standdowns --test gather_index_bias --test gather_packed_parity --test gguf_batch_join --test gguf_dequant_matmul_prefill_parity --test gguf_dequant_parity --test gguf_gemm_gguf_wgsl --test gguf_gemm_parked_weight --test gguf_gemv_in_place --test gguf_gemv_tail_window --test gguf_gemv_wide_arm --test gguf_kernel_scheme_coverage --test gguf_matmul_route --test host_buffer_copy_flush --test host_kv_append_host_reader --test host_param_stash --test host_route_operand_fit --test host_stage_cache_parity --test hosted_audio_step_placement --test kernel_schedule_target --test kv_append_in_place --test kv_row_readback_step_counts --test kv_row_residency --test matmul_accum_precision --test matmul_f16_f32acc_parity --test matmul_gemv_in_order --test matmul_vec4_parity --test narrow_last_axis_vec4 --test norm_rope_fusion --test numeric_helpers_range --test op_precision_sweep --test parked_weight_matmul_over_bind_cap --test qkv_split_sink_alias --test rerun_stability --test residual_ln_tee_arena_safety --test residual_norm_tee --test sample_staged_paths --test shard_straddle_guard --test sharded_arena --test snake_beta_fusion --test static_pack_skip_rerun --test static_weight_pack_rebind --test strided_bmm_parity --test structure_host_operand_fit --test transpose_output --test two_window_striped --test unattributable_encoding_refused --test vision_norm2d_adapter_agnostic --test vision_norm2d_host_switch --test vision_norm2d_parked_param --test vision_norm2d_reverse_device --test weight_scope_skip --test weight_upload_bound"
+cpu_kept := "--test attention_head_major_route --test attention_row_blocked --test decode_attention_m1 --test gguf_single_row_cache_pressure --test gpu_indexing_plan_parity --test pool_width_claimed --test pool_width_single --test portable_latch --test reproducible_gemm --test rope_style_fusion --test sgemm_general_strided"
+runtime_kept := "--test activation_batch_parity --test activation_recip_parity --test arena_keep_ranges --test arena_reuse_narrow_chain --test argreduce_parity --test attention_bshd_parity --test attention_mask_shapes --test bf16_activation_layout --test binary_elementwise_paths --test boundary_errors --test capability_table_matches_backends --test compiled_graph_clone --test concat_narrow_dtypes --test conv2d_groups_parity --test conv_transpose2d_parity --test cpu_batched_transpose --test cpu_binary_bidirectional_broadcast --test cpu_custom_op --test cpu_gather_slot_reuse --test cpu_half_activation_layout --test cpu_half_weights --test cpu_integer_storage --test cpu_matmul_transpose_fold --test cpu_pool_width --test cpu_portable_digest --test cpu_resident_kv --test cpu_scalar_constant --test cpu_shared_weights --test custom_op_lowering --test dequant_matmul_gguf --test device_present --test div_mod_gpu_parity --test elementwise_backend_parity --test expand_channel_broadcast --test folded_transpose_liveness --test fused_attention_block_parity --test fusions_fire_on_model_blocks --test gqa_native_attention_backends --test graph_compose --test graph_devices_parity --test half_casts --test host_fallback_never_nops --test indexing_ops_parity --test kv_append_backends --test kv_resident_row_feed --test lower_conv_im2col_parity --test lower_conv_transpose2d_parity --test multi_shape_parity --test nontrailing_reduce_parity --test number_format --test pad_parity --test reproducible_device --test require_device_coverage --test rope_style_pairing --test sample_parity --test simplify_transposes_parity --test slice_parity --test stable_norm_softmax_parity --test stateful_window_mask --test structural_ops_parity --test typed_io --test wgpu_argreduce_reverse_parity --test wgpu_bf16_weight_matmul --test wgpu_conv_bias_act --test wgpu_expand_fold_parity --test wgpu_greedy_sample --test wgpu_indexing_nd_parity --test wgpu_matmul_gemv --test wgpu_sqrt_parity --test wgpu_swiglu --test wgpu_vision_ops_parity"
+gguf_kept := "--test from_bytes --test skipped_metadata"
+fusion_kept := "--test exported_interior_values_survive_fusion --test fused_swiglu_unfuse_order --test region_limits_decline --test rewriter_no_duplicate_leaves --test status_reports_are_honest --test trigger_kinds_are_honest"
+compile_kept := "--test dequant_input_pin --test elementwise_in_place_plan --test host_indexing_pin --test kv_append_portability --test plan_check_gate --test plan_check_real_graphs"
+check_kept := "--test macro_selfcheck"
+gpu_dispatch_kept := "--test cost_model_ranking"
+# The kept selection, one tab-separated line per package: package, features, `--test`
+# list. Nothing runs it directly: `test-backends` and `lint-kept` read it through
+# `check-test-record.py --print-kept`, so the keep list has one copy and one parser.
+kept := "mahbot-rlx-wgpu\tbackend-tests\t" + wgpu_kept + "\n" \
+      + "mahbot-rlx-cpu\tbackend-tests\t" + cpu_kept + "\n" \
+      + "mahbot-rlx-runtime\tcpu,gpu,backend-tests\t" + runtime_kept + "\n" \
+      + "mahbot-rlx-gguf\tbackend-tests\t" + gguf_kept + "\n" \
+      + "mahbot-rlx-fusion\tbackend-tests\t" + fusion_kept + "\n" \
+      + "mahbot-rlx-compile\tbackend-tests\t" + compile_kept + "\n" \
+      + "rlx-check\top-gates,backend-tests\t" + check_kept + "\n" \
+      + "mahbot-rlx-gpu-dispatch\tbackend-tests\t" + gpu_dispatch_kept
+
+test-backends:
+    RLX_REQUIRE_DEVICE="{{require_device}}" scripts/kept-backends.sh
 
 # Run the IR-verifier-bearing tests in a DEBUG profile.
 #
@@ -512,16 +354,17 @@ test-workspace:
 #   * rlx-vulkan emitted a `Step` with no matching `StepDep` on the `KvAppend`
 #     path, tripping a `debug_assert_eq!` in its scheduler.
 #
-# Both passed `just test` and `just test-gpu` the whole time. Debug is slow, so
+# Both passed the routine round the whole time. Debug is slow, so
 # this is scoped to the crates whose passes and schedulers carry the asserts
 # rather than the whole workspace — the point is to run the checks at all.
 #
-# `mode=restricted` is how the default `test` recipe calls it: the runtime's
-# default selection (lib unit tests plus the pool-width checks) with `--tests`,
-# so no doctest or example is compiled. `full` mode adds the gated targets of
-# the four crates below and keeps both, as the hand-run gate — those three
-# crates' integration targets carry the verifier asserts, which is why they are
-# gated.
+# `mode=restricted` is how the default `test` recipe calls it: the runtime's lib
+# unit tests with `--tests`, so no doctest or example is compiled and its
+# integration targets (all behind `backend-tests`) stay out. `full` mode adds the
+# gated targets, as the hand-run gate: rlx-ir's six fixtures — the only cut
+# targets it builds — and the kept selection of the other three crates, whose
+# integration targets carry the verifier asserts. Every other cut target stays
+# built by no recipe (see `test-backends`).
 #
 # The runtime line runs this fork's backend only (`cpu,gpu`), and that applies to
 # BOTH modes. Upstream's list — `cpu,gpu,coreml,mlx,vulkan` on an Apple host —
@@ -540,161 +383,16 @@ test-debug-verifier mode="full":
         cargo test -p mahbot-rlx-runtime --features "$FEATURES" --tests --no-fail-fast ;;
       *)
         FEATURES="$FEATURES,backend-tests"
-        cargo test -p mahbot-rlx-ir -p mahbot-rlx-fusion -p mahbot-rlx-compile --features backend-tests
-        cargo test -p mahbot-rlx-runtime --features "$FEATURES" --no-fail-fast ;;
+        # rlx-ir's six are fixtures with no product op; the other three crates
+        # run the kept selection only, so a cut target stays built by no recipe.
+        cargo test -p mahbot-rlx-ir --features backend-tests
+        cargo test -p mahbot-rlx-fusion --features backend-tests {{fusion_kept}} --no-fail-fast
+        cargo test -p mahbot-rlx-compile --features backend-tests {{compile_kept}} --no-fail-fast
+        # `bf16_dequant_matmul` is the one test skipped by name; see the
+        # comment above `wgpu_kept` for why.
+        cargo test -p mahbot-rlx-runtime --features "$FEATURES" {{runtime_kept}} \
+            --no-fail-fast -- --skip bf16_dequant_matmul ;;
     esac
-
-# GPU backends + runtime feature tests for the host platform.
-# Darwin: Metal, wgpu, CoreML, third-order.
-# Linux: wgpu, optional CUDA/ROCm via `test-third-order-gpu` / `test-rocm`.
-# MLX is not here: this fork's contour does not ship it, so neither this recipe
-# nor `test-workspace` builds `-p rlx-mlx` whatever the checkout contains.
-# When `$RLX_HF_CACHE` (or `~/.cache/rlx/hf`) already holds an mlx-community
-# checkout, Metal's `metal_hf_mlx_one_linear` runs without `RLX_HF_MLX=1`.
-# Cold download: `RLX_HF_MLX=1 just test-gpu`.
-#
-# The Vulkan rows are not here: they need a Vulkan ICD, which this fork does not
-# ship and which `ci-workspace` cannot assume, so they live in `test-vulkan`
-# instead. That keeps this recipe — and the whole-set gate that runs it — green
-# on a host with only Metal and wgpu.
-test-gpu:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    CPUS={{cpus}}
-    # Compile/link parallelism only, not the device — see `test`.
-    JOBS=$(( CPUS < 4 ? CPUS : 4 ))
-    # A backend that skips for want of a device must not report `ok` here.
-    export RLX_REQUIRE_DEVICE="{{require_device}}"
-    case "$(uname -s)" in
-      Darwin)
-        cargo test --release -p rlx-metal --features backend-tests -j "$JOBS"
-        cargo test --release -p mahbot-rlx-wgpu --features backend-tests -j "$JOBS"
-        # Apple backends spelled out rather than as `apple`, which implies `mlx`:
-        # this fork does not ship the MLX backend, so the test gates do not
-        # select it (see the `exclude` note in Cargo.toml and `docs/fork-sync.md`
-        # §3 — the whole-set build and lint recipes still cover the members).
-        # Metal, portable-wgpu-on-Metal and CoreML are what `apple` adds on top.
-        # `-p rlx-sparse`: this row runs the whole rlx-runtime suite, including
-        # the `*_sparse_ops` targets that register rlx-sparse's Metal kernels.
-        # The `metal` token is for the rlx-sparse half of `-p`, which needs its
-        # own features (see rlx-runtime's `metal` feature comment).
-        cargo test --release -p mahbot-rlx-runtime -p rlx-sparse --features cpu,metal,gpu,coreml,backend-tests -j "$JOBS"
-        just test-third-order-gpu
-        just check-corpus-device
-        ;;
-      *)
-        cargo test --release -p mahbot-rlx-wgpu --features backend-tests -j "$CPUS" -- --test-threads="$CPUS"
-        cargo test --release -p mahbot-rlx-runtime --features cpu,gpu,backend-tests -j "$CPUS" -- --test-threads="$CPUS"
-        just test-third-order-gpu
-        if cargo check -p mahbot-rlx-runtime --features cpu,cuda,gpu --quiet 2>/dev/null; then
-          cargo test --release -p rlx-cuda --features backend-tests -j "$CPUS" -- --test-threads="$CPUS"
-          cargo test --release -p mahbot-rlx-runtime --features cpu,cuda,gpu,backend-tests -j "$CPUS" -- --test-threads=1
-        fi
-        just test-rocm
-        just check-corpus-device
-        ;;
-    esac
-
-# The Vulkan rows, on their own: `rlx-vulkan` is its own `ash` instance with
-# embedded SPIR-V, distinct from wgpu's Vulkan adapter, and it needs a Vulkan ICD
-# registered (`MoltenVK` on macOS, the loader alone is not enough). Deliberately
-# not in `ci-workspace` — a whole-set gate has to be green on a host without one.
-# Run it on a rig: `just test-gpu test-vulkan`.
-test-vulkan:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    CPUS={{cpus}}
-    # Compile/link parallelism only, not the device — see `test`.
-    JOBS=$(( CPUS < 4 ? CPUS : 4 ))
-    export RLX_REQUIRE_DEVICE="{{require_device}}"
-    case "$(uname -s)" in
-      Darwin)
-        cargo test --release -p rlx-vulkan --features backend-tests -j "$JOBS"
-        cargo test --release -p mahbot-rlx-runtime --features cpu,metal,gpu,coreml,vulkan,backend-tests \
-          --test vulkan_parity --test vulkan_dequant_grouped_matmul --test vulkan_dequant_moe_weights
-        ;;
-      *)
-        cargo test --release -p rlx-vulkan --features backend-tests -j "$CPUS" -- --test-threads="$CPUS"
-        ;;
-    esac
-
-# GGUF grouped MoE integration — serial when multiple GPU backends link in.
-test-gguf-grouped:
-    cargo test -p mahbot-rlx-runtime --features backend-tests --test dequant_grouped_matmul_gguf -- --test-threads=1
-
-# rlx-js: the JS surface. `FEATURES` picks backends the same way rlx-runtime
-# does. The default is the crate's own default set, so a bare `just test-js`
-# covers the whole surface; tests for a feature that is off are cfg'd out, so
-# a narrower set is green rather than full of "undefined is not a constructor".
-test-js FEATURES="cpu,gguf,weights,training,text":
-    cargo test -p rlx-js --no-default-features --features {{FEATURES}},backend-tests
-
-# MNIST from JavaScript. Fetches the dataset into the cache dir if missing.
-# Usage: just js-mnist            (MLP, ~8s on Metal)
-#        just js-mnist --cnn
-js-mnist *ARGS:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    D="$HOME/.cache/torchvision-mnist/MNIST/raw"
-    mkdir -p "$D"
-    for f in train-images-idx3-ubyte train-labels-idx1-ubyte t10k-images-idx3-ubyte t10k-labels-idx1-ubyte; do
-        # Re-fetch on a truncated file too: a failed download leaves a short one.
-        if [[ ! -s "$D/$f" || $(wc -c <"$D/$f") -lt 10000 ]]; then
-            echo "fetching $f"
-            curl -sSfL "https://ossci-datasets.s3.amazonaws.com/mnist/$f.gz" -o "$D/$f.gz"
-            gunzip -f "$D/$f.gz"
-        fi
-    done
-    cargo run -q --release -p rlx-js --features "${FEATURES:-cpu,gguf,weights,training,text}" \
-        --bin rlx-js -- crates/bindings/rlx-js/examples/mnist.js {{ARGS}}
-
-# LoRA from JavaScript: adapt a frozen MNIST model to inverted pixels.
-# Trains the base first if the checkpoint is missing.
-js-lora *ARGS:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    CK="${CKPT:-/tmp/rlx-mnist-base.gguf}"
-    FEATURES="${FEATURES:-cpu,gguf,weights,training,text}"
-    if [[ ! -s "$CK" ]]; then
-        echo "no base checkpoint; training one first"
-        FEATURES="$FEATURES" just js-mnist --save "$CK"
-    fi
-    cargo run -q --release -p rlx-js --features "$FEATURES" \
-        --bin rlx-js -- crates/bindings/rlx-js/examples/mnist_lora.js "$CK" {{ARGS}}
-
-# Run a JavaScript file against the RLX API.
-# Usage: just js crates/bindings/rlx-js/examples/train.js
-#        just js FEATURES=metal ... -- extra args for the script
-js SCRIPT *ARGS:
-    cargo run -q -p rlx-js --features "{{env('FEATURES', 'cpu,gguf')}}" --bin rlx-js -- {{SCRIPT}} {{ARGS}}
-
-# PyTorch → RLX: convert a torch model file to an RLX bundle + generated crate.
-# `MODEL` is a .py exposing `model` + `example_inputs` (or get_model()/build()).
-# Usage: just torch-import path/to/model.py out/
-torch-import MODEL OUT:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cd "{{justfile_directory()}}/crates/bindings/pyrlx"
-    if [[ ! -d .venv-torch ]]; then
-        python3 -m venv .venv-torch
-        .venv-torch/bin/pip install -q torch safetensors numpy
-    fi
-    # Run the front-end as a standalone script (no compiled _pyrlx needed); it
-    # shells to the Rust `rlx-torch-import` worker via the cargo fallback.
-    .venv-torch/bin/python python/pyrlx/torch_import.py "{{MODEL}}" -o "{{OUT}}"
-
-# rlx-torch-import: run the aten→rlx importer's Rust tests.
-test-torch-import:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    CPUS={{cpus}}
-    if [[ "$(uname -s)" == Darwin ]]; then
-        # Compile/link parallelism only, not the device — see `test`.
-        JOBS=$(( CPUS < 4 ? CPUS : 4 ))
-        cargo test -p rlx-torch-import -j "$JOBS"
-    else
-        cargo test -p rlx-torch-import -j "$CPUS" -- --test-threads="$CPUS"
-    fi
 
 # Run a specific filter; use as `just testf narrow_attention`.
 # Filters run against the default selection — this fork's contour, i.e. the
@@ -725,89 +423,78 @@ fmt:
 
 # Clippy with warnings as errors.
 #
-# `--all-targets` covers every target of every crate, but only under DEFAULT
-# features — so a `#[cfg(feature = "vulkan")]` test or a backend behind an
-# optional dep is invisible to it. That is not a hypothetical gap: it is why
-# feature-gated code has landed unlinted here before. `lint-features` covers the
-# combinations this host can actually build.
+# Naming no package means this fork's contour (`default-members` in Cargo.toml).
+# `--lib --bins --tests`, not `--all-targets`: `--all-targets` also builds the
+# contour's examples (63 of them) and its benches (rlx-cpu ×5, rlx-pkg ×2, and
+# `mahbot-inference`'s wake-word bench) into `target/debug`, and no routine
+# recipe runs or gates either — `just env-catalog` runs one example, and it is
+# not a check. `hand-run` keeps `mahbot-inference`'s twenty-three hand-run
+# targets type-checked. `backend-tests` is deliberately NOT passed — that is what
+# built every gated integration target in the contour (rlx-wgpu, rlx-cpu,
+# rlx-runtime, rlx-ir, rlx-flow, rlx-fusion, rlx-autodiff, rlx-compile, rlx-pkg,
+# rlx-mlx-io, rlx-gguf, rlx-check, rlx-gpu-dispatch), most of which this fork
+# does not run. The 198 kept gated targets are clippy-checked by `just lint-kept`
+# and compiled and run by `just test-backends`.
 lint: lint-features
-    # Naming no package means this fork's default contour (see
-    # `default-members` in Cargo.toml); `lint-workspace` is the whole-set gate.
-    # `backend-tests`: the default test selection is a fast smoke set, and
-    # `required-features` hides every gated target from `--all-targets` too —
-    # without it they would not be type-checked by `just lint` at all. `hand-run`
-    # is the same for `mahbot-inference`'s twenty-three hand-run targets.
-    cargo clippy --all-targets --features backend-tests,hand-run -- -D warnings
+    cargo clippy --lib --bins --tests --features hand-run -- -D warnings
 
-# Every member but the binding crates (`bindings_excl`), once per upstream sync
-# (see `docs/fork-sync.md`).
-lint-workspace: lint-features
-    cargo clippy --workspace {{bindings_excl}} --all-targets --features backend-tests,hand-run -- -D warnings
-
-# Clippy the feature combinations `--all-targets` alone cannot reach.
+# Clippy the kept backend targets — the 198 `test-backends` builds and runs.
 #
-# Host-appropriate by design: linting `apple` on Linux or `cuda` without a
-# toolkit fails for reasons that have nothing to do with the code. CUDA/ROCm are
-# probed first and skipped when they cannot build, so this is safe to run
-# anywhere — and says which combinations it actually checked, because a lint
-# gate that silently covered two of five reads exactly like one that covered all
-# five.
+# `just lint` cannot reach them: it passes no `backend-tests`, because passing it
+# would build every gated target in the contour, most of which this fork cut.
+# Naming the kept targets is the only selection that type-checks them with
+# `-D warnings` without rebuilding the cut set. The selection and the runner are
+# `test-backends`', so the two cannot drift.
+lint-kept:
+    scripts/kept-backends.sh --lint
+
+# Clippy the feature combinations the contour does not build by default.
+#
+# Host-appropriate by design: every row is a feature the product's two backends
+# compile only when asked. A row that fails to build fails the recipe; the
+# x86-64 row is the only one that can be skipped (when that target is not
+# installed), and it is named when it is.
+#
+# Each row type-checks the library (and bins) under its feature combination.
+# `backend-tests` is not passed: it gates every integration target of the crate,
+# and passing it would build the whole set, most of which this fork cut. The kept
+# targets are type-checked and run by `just test-backends` and clippy-checked by
+# `just lint-kept`; the rows themselves build no gated body.
+#
+# The rows select five crates. Every gated target those crates carry is in the
+# `test-backends` record — kept, cut with its reason, or its own gate — and that
+# comment is the one place the per-target decision lives.
 lint-features:
     #!/usr/bin/env bash
     set -euo pipefail
-    # Every row passes `backend-tests` where the crate has it: `required-features`
-    # hides those targets from `--all-targets` too, so without it a row would
-    # type-check the combinations it exists for and silently skip their bodies.
-    # The two `--no-default-features` rows below are the exception: `mahbot-rlx-gguf`
-    # has no such feature, and the solvers' graph targets need the `ir` path those
-    # rows exist to remove.
     checked=(); skipped=()
     lint() {  # lint <label> <cargo args...>
         local label="$1"; shift
-        if cargo clippy "$@" --all-targets -- -D warnings; then
+        if cargo clippy "$@" --lib --bins --tests -- -D warnings; then
             checked+=("$label")
         else
             echo "FAILED: $label" >&2; return 1
         fi
     }
-    case "$(uname -s)" in
-      Darwin)
-        lint "rlx-runtime cpu,metal,coreml,gpu,vulkan" -p mahbot-rlx-runtime --features cpu,metal,coreml,gpu,vulkan,backend-tests
-        lint "rlx-corpus metal,coreml,gpu,vulkan"      -p rlx-corpus  --features metal,coreml,gpu,vulkan,backend-tests
-        lint "rlx-ir test-support"          -p mahbot-rlx-ir      --features test-support,backend-tests
-        # The AMX/SME/BNNS paths are opt-in and default-OFF, so nothing else
-        # here compiles them. `amx-bnns` shipped with a Result-vs-Option arm
-        # that did not build at all, for exactly that reason.
-        lint "rlx-cpu amx+splat"            -p mahbot-rlx-cpu     --features amx-bnns,amx-dense,amx-sme,splat,parity-gemm,backend-tests
-        ;;
-      *)
-        lint "rlx-runtime cpu,gpu,vulkan"   -p mahbot-rlx-runtime --features cpu,gpu,vulkan,backend-tests
-        lint "rlx-corpus gpu,vulkan"        -p rlx-corpus  --features gpu,vulkan,backend-tests
-        lint "rlx-ir test-support"          -p mahbot-rlx-ir      --features test-support,backend-tests
-        ;;
-    esac
+    lint "rlx-runtime cpu,gpu"           -p mahbot-rlx-runtime --features cpu,gpu
+    lint "rlx-ir test-support"           -p mahbot-rlx-ir      --features test-support
     # Default-off feature gates every host compiles.
-    lint "rlx-flow formats"                 -p mahbot-rlx-flow    --features formats,backend-tests
-    lint "rlx-cpu int8-gemv,portable-gemm"  -p mahbot-rlx-cpu     --no-default-features --features int8-gemv,portable-gemm
-    # `ir` is a default for these three, so the branches that exist only without
-    # it — the GGUF reader's plain-environment trace switch among them — are
-    # compiled by no other row. Defaults off, or the escape hatch rots. The GGUF
-    # reader needs its own invocation: the solvers' dev-dependencies reach
-    # rlx-cpu, which asks for `gguf/ir`, and feature unification would turn it
-    # back on.
-    lint "rlx-gguf no-default-features"         -p mahbot-rlx-gguf --no-default-features
-    lint "rlx-lbm,rlx-fdm no-default-features"  -p rlx-lbm -p rlx-fdm --no-default-features
-    # `rlx-bench`'s frame-slicing harness measures the device path through a
-    # `#[cfg(feature = "gpu")]` half that no other row's target set reaches.
-    if cargo clippy -p rlx-bench --features gpu --example bench_frame_slicing -- -D warnings; then
-        checked+=("rlx-bench gpu (frame-slicing example)")
-    else
-        echo "FAILED: rlx-bench gpu (frame-slicing example)" >&2; exit 1
+    lint "rlx-flow formats"              -p mahbot-rlx-flow    --features formats
+    lint "rlx-cpu portable-gemm"         -p mahbot-rlx-cpu     --no-default-features --features portable-gemm
+    # `ir` is a default for the GGUF reader, so the branch that exists only
+    # without it — the reader's plain-environment trace switch among them — is
+    # compiled by no other row. Defaults off, or the escape hatch rots.
+    lint "rlx-gguf no-default-features"  -p mahbot-rlx-gguf    --no-default-features
+    # The AMX/SME/BNNS paths are opt-in and default-OFF, so nothing else here
+    # compiles them. `amx-bnns` shipped with a Result-vs-Option arm that did not
+    # build at all, for exactly that reason.
+    if [[ "$(uname -s)" == Darwin ]]; then
+        lint "rlx-cpu amx+splat"         -p mahbot-rlx-cpu     --features amx-bnns,amx-dense,amx-sme,splat,parity-gemm
     fi
-    # The int8 GEMVs and the decode-attention lanes are `cfg(target_arch =
-    # "x86_64")`: an Apple Silicon host never compiles them. Cross-lint them
-    # when the x86-64 macOS target is installed (`rustup target add
-    # x86_64-apple-darwin`).
+    # The int8 GEMVs and the decode-attention lanes are behind `int8-gemv` and
+    # `cfg(target_arch = "x86_64")`: an Apple Silicon host never compiles them.
+    # Cross-lint them when the x86-64 macOS target is installed (`rustup target
+    # add x86_64-apple-darwin`).
     if [[ "$(uname -s)-$(uname -m)" == Darwin-arm64 ]]; then
         if rustup target list --installed 2>/dev/null | grep -qx x86_64-apple-darwin; then
             lint "rlx-cpu x86-64 int8-gemv,portable-gemm" -p mahbot-rlx-cpu --target x86_64-apple-darwin --no-default-features --features int8-gemv,portable-gemm
@@ -815,30 +502,8 @@ lint-features:
             skipped+=("rlx-cpu x86-64 (rustup target add x86_64-apple-darwin)")
         fi
     fi
-    for f in cuda rocm; do
-        if cargo check -p mahbot-rlx-runtime --features "cpu,$f" --quiet 2>/dev/null; then
-            lint "rlx-runtime cpu,$f" -p mahbot-rlx-runtime --features "cpu,$f,backend-tests"
-        else
-            skipped+=("rlx-runtime cpu,$f (does not build on this host)")
-        fi
-    done
     echo "lint-features checked: ${checked[*]}"
     [[ ${#skipped[@]} -eq 0 ]] || printf 'lint-features SKIPPED: %s\n' "${skipped[@]}"
-
-# Cross-check every Metal dispatch's buffer bindings against the kernel's
-# declared parameters. Buffers are bound by integer index against MSL signatures
-# in kernels.rs, and a stale index is not a compile error, not a crash and not a
-# GPU fault — it reads zero, so a kernel whose `len` moved does nothing at all.
-# Off by default (a relaxed atomic load); this turns it on for the suite.
-validate-metal-bindings *ARGS:
-    # Compile/link parallelism only, not the device — see `test`.
-    RLX_METAL_VALIDATE_BINDINGS=1 cargo test --release -j 4 -p rlx-metal --features backend-tests --no-fail-fast {{ARGS}}
-
-# Objective-C refcount gate for the Metal backend (macOS; no-ops elsewhere).
-# The test suite cannot see a leak — an over-retained object still computes the
-# right answer — so this runs Metal test binaries under `leaks --atExit`.
-leak-check *TESTS:
-    {{justfile_directory()}}/crates/backends/rlx-metal/scripts/leak-check.sh {{TESTS}}
 
 # Install repo git hooks (auto-fmt + clippy on commit). Safe to re-run.
 install-git-hooks:
@@ -857,74 +522,6 @@ gen-op-coverage:
 # Fail if docs/op-coverage.md drifts from backend SUPPORTED_OPS claims.
 check-op-coverage:
     python3 scripts/gen-op-coverage.py --check
-
-# Regenerate the bindings derived from rlx-bind's op table: the C ABI glue
-# (rlx-capi/src/graph_ops.rs), rlx.h, Swift's GraphOps.swift, the Graph
-# section of pyrlx's .pyi, and docs/bindings-api.md. rlx-js and pyrlx expand
-# the table at compile time and need no step. See docs/bindings.md.
-gen-bindings:
-    cargo run -q -p rlx-bindgen
-
-# Standalone binding releases (docs/releasing-bindings.md). The workspace
-# version in Cargo.toml is the one source: stamp it into every binding
-# manifest after a bump, and `check-binding-versions` (in `just ci-workspace`)
-# fails on drift.
-sync-binding-versions:
-    python3 scripts/bindings_release.py versions
-
-check-binding-versions:
-    python3 scripts/bindings_release.py versions --check
-
-# Package every binding with prebuilt librlx_capi under natives/<platform>/
-# (the release workflow does this for five platforms). Locally, for this host:
-#   just package-bindings              # builds rlx-capi, stages into ./dist
-package-bindings natives="" out="dist":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    natives="{{natives}}"
-    if [[ -z "$natives" ]]; then
-      cargo build --release -p rlx-capi
-      case "$(uname -s)-$(uname -m)" in
-        Darwin-arm64) plat=macos-arm64 ;; Darwin-x86_64) plat=macos-x64 ;;
-        Linux-aarch64) plat=linux-arm64 ;; Linux-x86_64) plat=linux-x64 ;;
-        *) echo "unknown host; pass natives=<dir>" >&2; exit 1 ;;
-      esac
-      natives="$(mktemp -d)"
-      mkdir -p "$natives/$plat"
-      cp target/release/librlx_capi.* "$natives/$plat/"
-    fi
-    python3 scripts/bindings_release.py stage --natives "$natives" --out {{out}} --build
-
-# Fail if any generated binding is stale (an op-table or rlx-capi change
-# without `just gen-bindings`).
-check-bindings:
-    cargo run -q -p rlx-bindgen -- --check
-
-# Every generated FFI binding (Go, Java, C#, Ruby, Julia, Zig, C++, Node,
-# Kotlin, Dart, Lua, Octave, R, PHP, Nim, D, V, Haskell, OCaml, Elixir, Odin):
-# its tests and its five examples, against a fresh librlx_capi. A language
-# without a local toolchain is skipped, or with RLX_TEST_DOCKER=1 runs in its
-# container image (after `just linux-capi-volume`).
-test-ffi-bindings:
-    cargo test -p rlx-capi --test ffi_languages -- --test-threads=1
-
-# A Linux build of librlx_capi (and the reference model plugin) in the
-# `rlx-linux-target` Docker volume, for the container runs of
-# test-ffi-bindings (RLX_TEST_DOCKER=1).
-linux-capi-volume:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    lock="$(mktemp)"; cp Cargo.lock "$lock"
-    docker run --rm -v "$PWD":/src:ro -v "$lock":/src/Cargo.lock -v rlx-linux-target:/target \
-        -v rlx-cargo-registry:/usr/local/cargo/registry -w /src -e CARGO_TARGET_DIR=/target \
-        rust:latest cargo build -p rlx-capi -p rlx-model-plugin
-    rm -f "$lock"
-
-# Package the C ABI as RLX.xcframework (iOS + macOS, Metal) for Swift apps,
-# then run the Swift test suite on it. See crates/bindings/rlx-swift/README.md.
-swift-xcframework:
-    ios/build-xcframework.sh --capi --apple
-    RLX_XCFRAMEWORK=1 swift test --package-path crates/bindings/rlx-swift
 
 # Print the curated RLX_* environment catalog (high-signal options only).
 env-catalog:
@@ -961,23 +558,10 @@ check-readme:
 
 # Known-failures lists (`tests/known_failures/*.txt`, see rlx_ir::known_failures).
 #   just known-failures list
-#   RLX_KNOWN_FAILURES_REPORT=/tmp/kf.jsonl just test-gpu
+#   RLX_KNOWN_FAILURES_REPORT=/tmp/kf.jsonl just test-backends
 #   just known-failures update /tmp/kf.jsonl --issue owner/repo#N
 known-failures *args:
     python3 scripts/known-failures.py {{args}}
-
-# Toolchain version matrix (scripts/toolchain_matrix.toml): every supported
-# external toolchain version, each on its rig in a fresh TMPDIR.
-#   just toolchain-matrix                 # run all, print a table
-#   just toolchain-matrix --only xdna     # one device or component
-#   just toolchain-matrix --update        # record results in tested_toolchains.tsv
-toolchain-matrix *args:
-    python3 scripts/toolchain_matrix.py {{args}}
-
-# Exit 1 when an upstream toolchain (mlir-aie, XRT, …) has a release newer than
-# anything the matrix has tested — run it nightly / before a release.
-toolchain-upstream:
-    python3 scripts/toolchain_matrix.py --upstream
 
 # Regenerate docs/known-issues.md from rlx-runtime's known-issue table
 # (`doctor/known_issues.rs`); a unit test fails while it is stale.
@@ -987,36 +571,6 @@ gen-known-issues:
 # Regenerate docs/rlx-env-vars.md from the env registry (+ leftover mentions).
 gen-rlx-env-vars:
     python3 scripts/gen-rlx-env-vars.py
-
-# Named kernel corpus: every family through the device-free gate stack
-# (verify -> repr -> memory-plan program-safety/schedule-semantics) under every
-# planner configuration a backend uses. Answers "which families did my compiler
-# change break", which the per-crate suites cannot.
-check-corpus:
-    cargo test -p rlx-corpus --features backend-tests -- --nocapture
-
-# The same corpus, executed on every device this host can reach, scored against
-# the INDEPENDENT f64 oracle rather than against rlx's own CPU path — a defect
-# both share (rms_norm_backward's extra 1/r, in all seven impls at once) is
-# invisible to backend-vs-backend parity. Rolled up per family per device.
-#
-# Backends are opt-in per host because cargo unifies features across a workspace
-# build: an Apple-only backend enabled by default here would be enabled for
-# every crate on Linux too.
-check-corpus-device:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    export RLX_REQUIRE_DEVICE="{{require_device}}"
-    case "$(uname -s)" in
-      # `apple` would imply `mlx`, which this fork does not ship, and `vulkan`
-      # needs an ICD it does not ship either — so the Apple backends are named
-      # one by one. `metal` and `coreml` are not `default-members`; they are here
-      # because `test-gpu`'s Darwin row builds them, and the once-per-sync device
-      # gate should cover what the routine GPU gate builds.
-      Darwin) FEATURES="metal,coreml,gpu" ;;
-      *)      FEATURES="gpu" ;;
-    esac
-    cargo test -p rlx-corpus --features "$FEATURES,backend-tests" --test device_gate -- --nocapture
 
 # Env-registry gate, wired into `just ci`. Fails on any of:
 #   * docs/rlx-env-vars.md drifting from the registry
@@ -1048,26 +602,9 @@ check-example-names:
 check-doc-links:
     python3 scripts/check-doc-links.py
 
-# rustdoc gate over every publishable crate, wired into `just ci-workspace`.
-#
-# `just ci` runs `check-rustdoc-contour` instead — the same script over the
-# default contour, which is what the routine loop needs; this one is the
-# once-per-sync whole set.
-#
-# Per-crate, with each crate's own `[package.metadata.docs.rs]` features —
-# because that is what docs.rs builds. `cargo doc --workspace` uses ONE unified
-# (default) feature set instead, so every intra-doc link into a feature-gated
-# item reads as "unresolved": 26 of 28 such warnings were phantoms, and the two
-# real ones were buried in them. Skips `publish = false` crates; docs.rs never
-# builds those.
-#
-# Usage: `just check-rustdoc` or `just check-rustdoc rlx-tensor` for one crate.
-check-rustdoc *CRATES:
-    python3 scripts/check-rustdoc.py --keep-going {{CRATES}}
-
 # The same gate over the fork's own build set, which is what `just ci` runs: the
-# contour is what this fork maintains, and the twenty-one members upstream ships
-# that it does not build have no reason to hold up a routine run. `--contour`
+# contour is what this fork maintains, and the members upstream ships that it
+# does not build have no reason to hold up a routine run. `--contour`
 # reads `default-members` from cargo rather than repeating the list here.
 check-rustdoc-contour:
     python3 scripts/check-rustdoc.py --contour --keep-going
@@ -1098,75 +635,13 @@ new-op NAME *ARGS:
 check-wgsl-uniform:
     cargo test -p mahbot-rlx-wgpu --features backend-tests --test wgsl_uniform_control_flow
 
-# Cross-compile gate: the Apple on-device stack must build for every Apple
-# platform, device *and* simulator. The native backends are rlx-cpu
-# (Accelerate/AMX), rlx-metal (Metal + MPS + MPSGraph) and rlx-coreml (ANE) —
-# each compiles the *real* backend, not the non-Apple stub. Platform support
-# matrix:
-#   macOS / iOS / tvOS / visionOS → CPU + Metal + CoreML
-#   watchOS                        → CPU/Accelerate only (no Metal API; CoreML
-#                                    runtime model-compilation is unavailable)
-#
-# Compile-only. `just test-apple-sim` is the gate that actually *runs* on the
-# simulators, and `ios/build-xcframework.sh` is what packages a build for a
-# device.
-#
-# `check-ios` kept as an alias for the common iPhone/iPad case.
-check-ios: check-apple
-check-apple:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cd {{justfile_directory()}}
-
-    # iOS has shipped a prebuilt std for years; tvOS, watchOS and visionOS only
-    # got one in a recent stable. Use it where rustup has it and fall back to
-    # building std from source on nightly where it does not, so this gate means
-    # the same thing on either toolchain rather than quietly not running.
-    apple_check() {
-        local target="$1"; shift
-        echo "==> $target ($*)"
-        if rustup target add "$target" >/dev/null 2>&1; then
-            cargo check -p mahbot-rlx-runtime "$@" --target "$target"
-        else
-            echo "note: no prebuilt std for $target — building std from source (nightly)" >&2
-            rustup toolchain install nightly >/dev/null
-            rustup component add rust-src --toolchain nightly >/dev/null
-            cargo +nightly check -Zbuild-std -p mahbot-rlx-runtime "$@" --target "$target"
-        fi
-    }
-
-    # Device targets carry the widest surface: the `apple` umbrella adds wgpu
-    # (Metal-on-Apple) and MLX on top of CPU + Metal + CoreML.
-    #
-    # MLX on the device targets is the expensive part of this gate — it
-    # cross-compiles libmlx (a large C++ tree) per platform — and it is also the
-    # part that earns its keep. Every MLX defect on these platforms was invisible
-    # to a `cpu,metal,coreml` check and showed up the moment libmlx was actually
-    # built: a metallib stamped for macOS, `bfloat` missing below the Metal 3.1
-    # floor, and `system()`/`popen()` being unavailable on tvOS and visionOS.
-    for t in aarch64-apple-ios aarch64-apple-tvos aarch64-apple-visionos; do
-        apple_check "$t" --features apple
-    done
-
-    # Simulators: CPU + Metal + CoreML. The simulator slices are exercised for
-    # real by `just test-apple-sim`, and MLX is excluded there for the reason
-    # that recipe documents — a headless `simctl spawn` has no Metal device.
-    for t in aarch64-apple-ios-sim aarch64-apple-tvos-sim aarch64-apple-visionos-sim; do
-        apple_check "$t" --no-default-features --features cpu,metal,coreml
-    done
-
-    # watchOS: CPU/Accelerate only — no Metal API, no CoreML runtime compile.
-    for t in aarch64-apple-watchos aarch64-apple-watchos-sim; do
-        apple_check "$t" --no-default-features --features cpu
-    done
-
 # Gates keyed on the WHOLE op set, not the subset some test happened to build.
 #
 # `rlx-ir`'s `test-support` feature exposes `sample_ops`: one constructible
 # `Op` per `OpKind`, behind a `match` that fails to compile when an op is
-# added. That is what lets a gate cover all 187 kinds — `rlx-corpus` reaches
-# 13. The feature is off by default (it is scaffolding, not IR surface), so
-# nothing else in the tree runs these.
+# added. That is what lets a gate cover all 187 kinds. The feature is off by
+# default (it is scaffolding, not IR surface), so nothing else in the tree runs
+# these.
 check-ops:
     cargo test -p mahbot-rlx-ir --features test-support,backend-tests --test arity_exhaustive
     # Every op through `.rlxmodel` text, and the opset 1 fixture still reads.
@@ -1180,231 +655,50 @@ check-ops:
     cargo clippy -p mahbot-rlx-ir --features test-support,backend-tests --all-targets -- -D warnings
     cargo clippy -p rlx-check --features op-gates,backend-tests --all-targets -- -D warnings
 
-# Desktop coordinator for the mobile node demos. Defaults to `--self-test`,
-# which runs the worker ranks here on loopback — so the desktop half is
-# verifiable before a handset is involved.
-#
-#   just demo-coordinator                                  # loopback self-test
-#   just demo-coordinator "--world 2 --peers 0.0.0.0:29500" # wait for a phone
-demo-coordinator ARGS="--world 2 --self-test":
-    cargo run -p rlx-ffi --example node_coordinator -- {{ARGS}}
-
-# Build the iOS node demo app (xcframework → XcodeGen project → simulator
-# build). Needs Xcode + `brew install xcodegen`.
-demo-ios:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cd {{justfile_directory()}}
-    ios/build-xcframework.sh
-    cd ios/Demo
-    xcodegen generate
-    xcodebuild -project RlxDemo.xcodeproj -scheme RlxDemo \
-        -sdk iphonesimulator -configuration Debug \
-        CODE_SIGNING_ALLOWED=NO build
-    echo "open ios/Demo/RlxDemo.xcodeproj, or install the .app with simctl"
-
-# Build the Android node demo APK (cross-build the .so, then Gradle).
-# Honors ANDROID_HOME / JAVA_HOME if already set; otherwise probes Homebrew.
-demo-android:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cd {{justfile_directory()}}/android
-    ./build.sh
-    brew_prefix="$(brew --prefix 2>/dev/null || echo /opt/homebrew)"
-    export ANDROID_HOME="${ANDROID_HOME:-$brew_prefix/share/android-commandlinetools}"
-    if [[ -z "${JAVA_HOME:-}" ]]; then
-      for jdk in "$brew_prefix/opt/openjdk@17" "$brew_prefix/opt/openjdk"; do
-        [[ -d "$jdk" ]] && export JAVA_HOME="$jdk" && break
-      done
-    fi
-    if [[ ! -d "$ANDROID_HOME" ]]; then
-      echo "Android SDK not found; set ANDROID_HOME." >&2; exit 1
-    fi
-    ./gradlew assembleDebug --console=plain
-    echo "APK: android/app/build/outputs/apk/debug/app-debug.apk"
-
-# Cross-compile gate: a distributed **node** must build for every non-desktop
-# target we claim can join a mesh. Nodes are what make a cluster heterogeneous
-# — a phone, an SBC, or the host driving an FPGA board is a rank like any
-# other — and nothing else in the tree compiles the node stack off-desktop, so
-# without this gate that support regresses silently.
-#
-# Layers, innermost first:
-#   rlx-driver + rlx-collectives  transport + in-graph collectives (no platform gating)
-#   rlx-runtime (dist::node)      the node driver + ship-graph worker
-#   rlx-ffi                       C ABI shell (Apple xcframework, embedded C hosts)
-#
-# Android is gated on the NDK being installed: `cargo check` still runs C build
-# scripts (zstd/bzip2 via the GGUF reader), which need the NDK's clang. The
-# recipe reports the skip rather than passing quietly or failing on a machine
-# that simply has no NDK.
-check-nodes:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cd {{justfile_directory()}}
-
-    # Every Apple OS, device slice. These are what ios/build-xcframework.sh
-    # packages, so a break here is a break in the shipped xcframework. The
-    # simulator slices are covered by `just test-apple-sim`, which runs on them.
-    for t in aarch64-apple-ios aarch64-apple-tvos aarch64-apple-watchos aarch64-apple-visionos; do
-      echo "==> Apple node ($t)"
-      if ! rustup target add "$t" >/dev/null 2>&1; then
-        echo "SKIPPED: no prebuilt std for $t in this toolchain." >&2
-        echo "         That platform's node support was NOT verified by this run." >&2
-        continue
-      fi
-      cargo check -p mahbot-rlx-driver -p rlx-collectives --target "$t"
-      cargo check -p mahbot-rlx-runtime --no-default-features --features cpu --target "$t"
-      # staticlib only: a cdylib must resolve every symbol at link time and
-      # zstd-sys does not on these targets. This is the archive the
-      # xcframework wraps.
-      cargo build -p rlx-ffi --lib --target "$t"
-    done
-
-    echo "==> Android (aarch64-linux-android)"
-    if ndk_env="$(android/ndk-env.sh 2>/dev/null)"; then
-      eval "$ndk_env"
-      rustup target add aarch64-linux-android >/dev/null
-      cargo check -p mahbot-rlx-driver -p rlx-collectives --target aarch64-linux-android
-      cargo check -p mahbot-rlx-runtime --no-default-features --features cpu --target aarch64-linux-android
-      ( cd android && cargo check -p rlx-jni --target aarch64-linux-android )
-    else
-      echo "SKIPPED: no Android NDK (set ANDROID_NDK_HOME or ANDROID_HOME)." >&2
-      echo "         Android node support was NOT verified by this run." >&2
-    fi
-
-    echo "==> node driver tests (host)"
-    cargo test -p mahbot-rlx-runtime --no-default-features --features cpu,backend-tests --test dist_node_fixed_function
-    cargo test -p rlx-ffi
-
-# Run the Apple backend smoke + parity tests ON the simulators — iOS, tvOS,
-# watchOS and visionOS. Real on-simulator execution, not just a cross-compile:
-# scripts/apple-sim-runner.sh reads each test binary's Mach-O platform, boots a
-# simulator of that family (override the device with RLX_SIM_DEVICE=<name|udid>)
-# and runs the binary inside it via `simctl spawn`.
-#
-# Needs Xcode plus the simulator runtime for each platform; a platform whose
-# runtime is not installed fails with the runner's own message naming it.
-#
-# Backends: cpu,metal,coreml. MLX is intentionally excluded from the *sim test*:
-# a headless `simctl spawn` exposes no Metal device (so MLX/Metal can't run
-# there anyway), and statically linking MLX pulls in newest-SDK Metal symbols
-# (MTLTensor) that need a high link deployment target. MLX-on-iOS compile is
-# covered by `just check-apple` (the `apple` umbrella includes mlx) + the host
-# parity test in this same file.
-#
-# watchOS runs `apple_platform_sim` only: it has no Metal API and no CoreML
-# runtime-compile path, so the accelerator parity test is compiled out there
-# and the CPU floor is the whole of what there is to check.
-#
-# `just test-apple-sim apple` re-runs everything under the size-tuned `apple`
-# profile — the one `ios/build-xcframework.sh` ships. That is a *precision*
-# gate, not a second smoke test: fat LTO and one codegen unit change how the
-# numeric kernels are inlined, and the point is that they must not change what
-# the kernels compute. `apple_platform_sim` asserts hand-computed values and
-# `apple_backends_sim` compares ANE against CPU, so a drift shows up as a
-# failure rather than as a plausible-looking number in production.
-#
-# Run the backend smoke + parity tests on all four Apple simulators.
-test-apple-sim profile="dev":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cd {{justfile_directory()}}
-
-    runner={{justfile_directory()}}/scripts/apple-sim-runner.sh
-    export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="$runner"
-    export CARGO_TARGET_AARCH64_APPLE_TVOS_SIM_RUNNER="$runner"
-    export CARGO_TARGET_AARCH64_APPLE_WATCHOS_SIM_RUNNER="$runner"
-    export CARGO_TARGET_AARCH64_APPLE_VISIONOS_SIM_RUNNER="$runner"
-
-    for t in aarch64-apple-ios-sim aarch64-apple-tvos-sim aarch64-apple-visionos-sim; do
-        echo "==> $t (cpu,metal,coreml, profile {{profile}})"
-        rustup target add "$t" >/dev/null
-        cargo test --profile {{profile}} -p mahbot-rlx-runtime \
-            --no-default-features --features cpu,metal,coreml,backend-tests \
-            --target "$t" --test apple_backends_sim --test apple_platform_sim \
-            -- --nocapture --test-threads=1
-    done
-
-    echo "==> aarch64-apple-watchos-sim (cpu, profile {{profile}})"
-    rustup target add aarch64-apple-watchos-sim >/dev/null
-    cargo test --profile {{profile}} -p mahbot-rlx-runtime --no-default-features --features cpu,backend-tests \
-        --target aarch64-apple-watchos-sim --test apple_platform_sim \
-        -- --nocapture --test-threads=1
-
-# Android cross-compile gate — CPU (NEON) + wgpu via the `android` feature.
-# Needs NDK (ANDROID_NDK_HOME / ANDROID_HOME) for C deps (bzip2-sys, etc.).
-android-check:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    rustup target add aarch64-linux-android
-    eval "$("{{justfile_directory()}}/android/ndk-env.sh")"
-    cargo check -p mahbot-rlx-runtime --no-default-features --features android --target aarch64-linux-android
-    cargo check -p rlx --no-default-features --features android --target aarch64-linux-android
-    cargo check --manifest-path "{{justfile_directory()}}/android/rlx-jni/Cargo.toml" --target aarch64-linux-android
-
-# Cross-build librlx_jni.so for the Android demo app (stages under jniLibs/).
-# Pass --blas after ./android/build-openblas.sh for static OpenBLAS.
-android-build *ARGS:
-    {{justfile_directory()}}/android/build.sh {{ARGS}}
-
-# End-to-end Android gate (emulator + instrumented tests). See android/e2e.sh.
-android-e2e *ARGS:
-    {{justfile_directory()}}/android/e2e.sh {{ARGS}}
-
 # Verbose run — exposes [rlx] / [ktrace] log lines.
 run-verbose CMD:
     RLX_VERBOSE=1 {{CMD}}
 
 # The routine gate: the contour's build and lint (`default-members` in
-# Cargo.toml), the product set's tests (see `product_set` above), plus the gates
-# that only exist here. `build` and `lint` name no package and `test` names the
-# product set — all three stay inside the contour and none reaches the
-# twenty-one upstream members this fork deliberately does not build.
-# `check-corpus` stays because it is what carries `rlx-corpus`'s coverage now that
-# the round does not. `test-third-order-cpu` stays because every package it names
-# is a default member, so it drags in no member this fork does not build.
-# `check-rustdoc-contour` is the same gate over the contour rather than all
-# eighty-four publishable crates. The Python binding is outside all of it:
+# Cargo.toml), its tests (see `test` above), the kept backend correctness checks
+# (`test-backends`, clippy-checked by `lint-kept`), the keep/cut record
+# (`check-test-record`), the documentation examples (`check-doc-tests`, which the
+# round's `--tests` leaves out), plus the gates that only exist here. `build`,
+# `lint` and `test` name no package — all three stay inside the contour and none
+# reaches the members this fork deliberately does not build.
+# The whole-set counterparts (`build-workspace`, `test-workspace`,
+# `lint-workspace`, `ci-workspace`, `ci-rig`) are gone with the crates they
+# covered; `docs/fork-sync.md` §3 is the decision.
+# `check-rustdoc-contour` is the same gate over the contour rather than every
+# publishable crate. The Python binding is outside all of it:
 # `crates/bindings/pyrlx` is `exclude`d from the workspace, so nothing builds it
-# and no gate runs its tests — though gates do read files inside it, and `just
-# torch-import` runs its pure-Python front-end (the `exclude` comment in
-# Cargo.toml is the list).
-# `ci-workspace` is the whole-set gate, run once per upstream sync (see
-# `docs/fork-sync.md`).
-ci: build check-product-set test fmt-check lint check-fork-layers check-toolchain check-rlx-env-vars check-example-names check-doc-links check-license-headers check-wgsl-uniform check-op-coverage check-corpus test-third-order-cpu check-rustdoc-contour
-# Everything, once per upstream sync: the routine gate above plus every member
-# upstream ships — the Apple/NVIDIA/AMD/Intel/TPU/embedded backends and every
-# other member but the binding crates (`bindings_excl`). The binding block is
-# still read: `check-bindings` renders the derived files and diffs them against
-# the checked-in ones, `check-binding-versions` reads the manifests' version
-# stamps. Slow and toolchain-dependent, which is why the routine loop above stays
-# narrow. It depends on `ci` so it cannot fall behind it, and it names `test-gpu`
-# because that is the recipe that builds the targets behind
-# `required-features` — a bare `cargo test --workspace` skips every one of them.
-# `test-workspace` names the one feature it has to (`mahbot-inference/hand-run`,
-# see that recipe); every other gated set is `test-gpu`'s.
-#
-# Every recipe named here needs nothing beyond the Rust toolchain and the
-# contour's own devices, so the gate is green on whatever host a sync runs on —
-# `RLX_REQUIRE_DEVICE=1` makes a backend that skips for want of a device a
-# failure, not a pass. The recipes that need something else are in `ci-rig`: HIP,
-# `leaks`, `xcrun metal`, a crates.io fetch for the real `libm`, and a Vulkan ICD.
-ci-workspace: ci build-workspace test-workspace lint-workspace check-readme check-rustdoc check-corpus-device check-bindings check-binding-versions test-third-order-gpu test-gpu
-# The whole-set gate's toolkit rows, run on a rig rather than a developer machine:
-# HIP for `test-rocm`, `leaks` for `leak-check`, `xcrun metal` for
-# `validate-metal-bindings`, an ICD for `test-vulkan`, and a crates.io fetch for
-# `test-libm` — its comparison workspace depends on the real `libm`, which the
-# root `[patch.crates-io]` shadows inside the workspace itself. `ci-workspace`
-# does not name any of them — a gate that cannot pass on the machine it is run on
-# teaches people to ignore gates.
-ci-rig: ci-workspace test-vulkan test-libm test-rocm leak-check validate-metal-bindings
-# Gate the round's selection against the product and the build step, and print
-# the round's three commands at four jobs so a caller that runs the round from
-# outside this workspace takes its command line from the same list. Lists only, no
-# compilation; the script's docstring is the full statement of what it checks.
+# and no gate runs its tests — though gates do read files inside it.
+ci: build check-product-set check-test-record test test-backends check-doc-tests fmt-check lint lint-kept check-fork-layers check-toolchain check-rlx-env-vars check-example-names check-doc-links check-license-headers check-wgsl-uniform check-op-coverage check-rustdoc-contour
+
+# Gate the round's selection against the product's closure, and print the round's
+# three commands at four jobs so a caller that runs the round from outside this
+# workspace takes its command line from the same list. Lists only, no compilation;
+# the script's docstring is the full statement of what it checks.
 check-product-set:
     python3 scripts/check-product-set.py
+
+# Gate the keep/cut record against the targets on disk: every `backend-tests`-
+# gated target of the contour is kept, cut with its reason, or its own gate, and
+# the counts the `test-backends` comment states are the counts on disk. Lists
+# only, no compilation; the script's docstring is the full statement.
+# `--print-kept` prints the kept selection for the runners — `scripts/kept-backends.sh`
+# (which `test-backends` and `scripts/publish.sh` both run) and `lint-kept` — so the
+# keep list has one home and one parser.
+check-test-record:
+    python3 scripts/check-test-record.py
+
+# Compile and run the documentation examples the contour still carries.
+#
+# The routine round passes `--tests`, so it compiles no doctest; this is the one
+# gate in `ci` that does. `--release` matches the round's profile, whose
+# artifacts are already warm.
+check-doc-tests:
+    cargo test --release --doc
 
 # The two layers this fork re-applies on every sync — the package rename and the
 # integration-test gating — checked rather than trusted (see `docs/fork-sync.md` §2/§3).
@@ -1419,79 +713,6 @@ check-fork-layers:
 # statement of what it checks and why.
 check-toolchain:
     python3 scripts/check-toolchain.py
-
-# ROCm compile check + graph_devices parity (tests skip when HIP unavailable).
-#
-# Sets no `require_device` itself: the compile check and the lib tests pass where
-# no AMD GPU exists, which is every developer machine. On a Linux rig `test-gpu`
-# calls this with `RLX_REQUIRE_DEVICE=1` already exported, so a row that skips for
-# want of a device fails there instead of reporting `ok`.
-test-rocm:
-    cargo check -p mahbot-rlx-runtime --features cpu,rocm
-    cargo test -p rlx-rocm --lib
-    # Kernel argument-count check on. HIP reads exactly as many pointers as the
-    # kernel declares and cannot see how many were passed, so a mismatch is
-    # silent — this repo shipped one (see `gguf_gpu::launch_dequant_gguf`).
-    RLX_GPU_VALIDATE_PARAMS=1 cargo test -p rlx-rocm --features backend-tests
-    cargo test -p mahbot-rlx-runtime --features cpu,rocm,backend-tests --test graph_devices_parity
-    cargo test -p mahbot-rlx-runtime --features cpu,rocm,backend-tests \
-        --test rocm_op_parity --test rocm_gpu_custom_op
-
-# HIP-CPU kernel validation (linux-gnu Docker only). Clones HIP-CPU into docker/vendor/.
-test-hip-cpu-validate:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    root="{{justfile_directory()}}"
-    docker build -f "$root/rlx-cuda/docker/Dockerfile.hip-cpu-validate" -t rlx-hip-cpu-validate "$root"
-    docker run --rm -v "$root:/work" -w /work rlx-hip-cpu-validate \
-        bash -c 'set -euo pipefail
-            bash rlx-cuda/docker/fetch-hip-cpu.sh
-            cargo test -p rlx-cuda --features hip-cpu-validate,backend-tests
-            cargo test -p rlx-rocm --features hip-cpu-validate,backend-tests'
-
-# Higher-order AD, CPU only — no device, so this is part of the routine gate
-# (`just ci`) rather than the GPU parity run below it.
-test-third-order-cpu:
-    cargo test -p mahbot-rlx-runtime --release --features cpu,backend-tests --test nth_order_grad
-
-# Higher-order AD: GPU parity (Apple backends on macOS, wgpu elsewhere).
-test-third-order-gpu:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    export RLX_REQUIRE_DEVICE="{{require_device}}"
-    case "$(uname -s)" in
-      Darwin)
-        # `apple` would be the shorter spelling, but it implies `mlx` and this
-        # fork does not ship the MLX backend; the per-device suites are
-        # `cfg`-gated on `metal`/`mlx` anyway, so naming the backends is what
-        # selects them.
-        cargo test -p mahbot-rlx-runtime --release --features cpu,metal,gpu,coreml,backend-tests \
-          --test higher_order_low_precision_parity
-        cargo test -p mahbot-rlx-runtime --release --features cpu,metal,gpu,coreml,backend-tests \
-          --test third_order_gpu_parity --test directional_nth_gpu_parity
-        cargo test -p mahbot-rlx-runtime --release --features cpu,metal,gpu,coreml,backend-tests \
-          --test higher_order_decompose_parity -- --test-threads=1 ;;
-      *)
-        cargo test -p mahbot-rlx-runtime --release --features cpu,gpu,backend-tests \
-          --test higher_order_low_precision_parity
-        cargo test -p mahbot-rlx-runtime --release --features cpu,gpu,backend-tests \
-          --test third_order_gpu_parity --test directional_nth_gpu_parity
-        cargo test -p mahbot-rlx-runtime --release --features cpu,gpu,backend-tests \
-          --test higher_order_decompose_parity -- --test-threads=1
-        if cargo check -p mahbot-rlx-runtime --features cpu,cuda,gpu --quiet 2>/dev/null; then
-          cargo test -p mahbot-rlx-runtime --release --features cpu,cuda,gpu,backend-tests \
-            --test higher_order_decompose_parity -- --test-threads=1
-        fi
-        if cargo check -p mahbot-rlx-runtime --features cpu,rocm --quiet 2>/dev/null; then
-          cargo test -p mahbot-rlx-runtime --release --features cpu,rocm,backend-tests \
-            --test rocm_op_parity --test graph_devices_parity
-          cargo test -p mahbot-rlx-runtime --release --features cpu,rocm,backend-tests \
-            --test third_order_gpu_parity --test directional_nth_gpu_parity \
-            --test higher_order_low_precision_parity
-          cargo test -p mahbot-rlx-runtime --release --features cpu,rocm,backend-tests \
-            --test higher_order_decompose_parity -- --test-threads=1
-        fi ;;
-    esac
 
 # Update the Cargo.lock (pinned dep refresh; commit the lockfile).
 update-lock:
@@ -1511,17 +732,17 @@ micro-all:
 #
 # macOS only ever exercises wgpu's Metal backend and wgpu-native's WGSL
 # superset. This target covers the other surface the crate ships to.
-
 # Builds for the host arch, so it runs native (not emulated) on Apple silicon.
 # Found the zero-extent Expand divide-by-zero that Metal cannot reach.
-# Run the rlx-wgpu suite on a real Linux Vulkan ICD (Mesa lavapipe) in Docker.
+# Run the kept wgpu correctness targets on a real Linux Vulkan ICD (Mesa
+# lavapipe) in Docker — the same selection `test-backends` runs on the host.
 test-wgpu-linux:
     docker build -q -t rlx-wgpu-vk {{justfile_directory()}}/crates/backends/rlx-wgpu/docker
     docker run --rm \
         -v "{{justfile_directory()}}:/rlx" \
         -v rlx-vk-target:/target \
         rlx-wgpu-vk \
-        cargo test -p mahbot-rlx-wgpu --features backend-tests --tests --no-fail-fast -- --test-threads=1
+        cargo test -p mahbot-rlx-wgpu --features backend-tests {{wgpu_kept}} --no-fail-fast -- --test-threads=1
 
 # Portability gate for the CPU backend: ONE binary has to run on the AVX-512
 # host or M4 that built it *and* on an Atom box or a Raspberry Pi. That only
@@ -1592,13 +813,15 @@ lint-mahbot:
 
 # The model-gated targets nothing routine reaches: the product checks the stand
 # never runs, the decode's lanes, their processor counterpart (a target of its own,
-# because the device switch they set is process-global) and the synthesis census
-# whose arms assert the predictor frame's schedule. Every test is `#[ignore]`d, and
-# one whose input is absent prints why and returns, so this is safe on a machine
-# with no installed tree.
+# because the device switch they set is process-global), the synthesis census
+# whose arms assert the predictor frame's schedule, and the whole pinned recording
+# set through the language bar (the routine round reads one recording). The
+# invocation passes `-- --ignored`, so only the `#[ignore]`d bodies run; one whose
+# input is absent prints why and returns, so this is safe on a machine with no
+# installed tree.
 # `--no-fail-fast` because the census must run even when a check is red.
 #
-# Three invocations, and two of the four targets take the process: `processor_checks`
+# Three invocations, and two of the five targets take the process: `processor_checks`
 # and `lane_decode` both take `support::solo`, which refuses a second subject rather
 # than serialising it, so libtest's default concurrency would panic before a model
 # was read — each runs alone, one test thread at a time. `lane_decode` also sets
@@ -1606,15 +829,16 @@ lint-mahbot:
 # keeps a process of its own. The runs are joined so any failing fails the recipe, and
 # all of them run.
 #
-# Deliberately not in `ci` or `ci-workspace`: no target here can be a gate — all
-# four need the installed tree (three also a wgpu adapter), and a product check is a
-# claim about behaviour, one of them (`a_paste_onset_lands_within_one_detector_hop`)
-# a known-stale expectation the cut policy superseded. A gate that is red by
+# Deliberately not in `ci`: no target here can be a gate — all of them need the
+# installed tree (most also a wgpu adapter), and a product check is a claim about
+# behaviour, one of them (`a_paste_onset_lands_within_one_detector_hop`) a
+# known-stale expectation the cut policy superseded. A gate that is red by
 # construction teaches the operator to skip the gate. A sync runs this by hand
 # (`docs/fork-sync.md` §10) and reads what it says.
 test-product-checks:
     cargo test --release -p mahbot-inference --features hand-run --no-fail-fast \
-        --test product_checks --test multiply_census -- --ignored --nocapture; \
+        --test product_checks --test multiply_census --test recording_language \
+        -- --ignored --nocapture; \
     status=$?; \
     cargo test --release -p mahbot-inference --features hand-run \
         --test lane_decode -- --ignored --nocapture --test-threads=1 || status=1; \

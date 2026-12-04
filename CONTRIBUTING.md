@@ -29,15 +29,15 @@ just install-git-hooks   # cargo fmt --all (re-stages fixed files) + clippy
 
 Backends are feature-gated and auto-detected — you build only what your hardware
 supports. A bare `cargo build` / `cargo test` at the root operates on this fork's
-default contour (`default-members` in [`Cargo.toml`](Cargo.toml)): `rlx-cpu`,
-`rlx-wgpu`, and every crate that is not a backend. The other backends stay
-workspace members and stay addressable by name (`cargo test -p rlx-metal
---features backend-tests`); `--workspace` asks for them all. On Apple Silicon the
-primary path is `cpu` + `metal` (optional `mlx`); CUDA/ROCm/TPU/Vulkan and the
-Cortex-M / FPGA products live behind their own features. See each backend crate's
-`README.md` for the specifics, and
-[`docs/backend-selection.md`](docs/backend-selection.md) for how the runtime
-picks between them.
+default contour (`default-members` in [`Cargo.toml`](Cargo.toml)): the product's
+normal dependency closure — `rlx-cpu`, `rlx-wgpu` and everything recognition,
+synthesis, the tagger and the wake path reach. The other backends stay workspace
+members and stay addressable by name (`cargo test -p rlx-metal
+--features backend-tests`); `--workspace` asks for them all. The primary path is
+`cpu` + `wgpu`; the Justfile's contour comment is the per-crate decision on what
+left the default build, and
+[`docs/backend-selection.md`](docs/backend-selection.md) covers how the runtime
+picks between devices.
 
 ## Ground rules
 
@@ -57,18 +57,13 @@ picks between them.
 
 ## Dev loop
 
-- **Local gate:** `just ci` is the whole-set build, `fmt-check`, lint, and
-  pyrlx pytest suite — and its test step is the **product set**, a fast smoke
-  gate: the unit tests of the default members on `mahbot-inference`'s normal
-  dependency closure, plus `rlx-check` by a clause — the graph checker and doctor,
-  whose tests are their only coverage — plus the pool-width checks. That set is
-  the Justfile's `product_set` — a subset of the `default-members` in
-  [`Cargo.toml`](Cargo.toml) and far short of every member — so the Apple / CUDA /
-  ROCm / NPU backends are not even compiled by it. The heavy integration
-  suites do real device/graph work and are opt-in with `--features
-  backend-tests`, through the recipes that name them (`test-gpu`, `test-rocm`,
-  `test-third-order-gpu`). It spans the GPU / ROCm matrix, so run the
-  subset your hardware supports (see [What CI expects](#what-ci-expects)).
+- **Local gate:** `just ci` is the routine gate — the contour's build,
+  `fmt-check`, lint, its tests, and the kept backend correctness checks. The
+  contour is `default-members` in [`Cargo.toml`](Cargo.toml) — the product's
+  normal dependency closure plus `rlx-check` by a clause; the Justfile's contour
+  comment is the per-crate decision. The other backends are not compiled by it.
+  The heavy integration suites are opt-in with `--features backend-tests`;
+  `just test-backends` runs the ones the product keeps.
 - **Format & lint:** `just fmt` / `just lint` (clippy with `-D warnings`). The
   pre-commit hook and `just ci` run these for you.
 - **Static graph check:** `cargo rlx check` folds shape/dtype verification,
@@ -101,29 +96,21 @@ research op — use the stable seams in
 - New backend work needs a **cross-backend parity test** against the CPU
   reference — a numeric match, not a shape-or-compile check. Prefer meaningful
   parity/integration coverage over trivial asserts.
-- `just test` runs the **product set** — the default members on
-  `mahbot-inference`'s normal dependency closure plus `rlx-check` by a clause,
-  listed once as `product_set` in the [`Justfile`](Justfile) with a clause for
-  every default member that leaves: those crates' unit tests plus the pool-width
-  checks. `--tests` keeps doctests and examples out of the routine round;
-  `just test-workspace` compiles both and runs the doctests, once per sync. The
-  heavy integration suites are opt-in with `--features backend-tests`; `just
-  test-gpu` adds the host GPU backends and runtime feature tests, and the
-  backend-specific recipes (`just test-mlx`, `just test-rocm`, `just test-fpga`,
-  …) pass that gate for the targets they name. They all live in the
-  [`Justfile`](Justfile).
+- `just test` runs the **product set** — `default-members`, the product's normal
+  dependency closure: those crates' unit tests. `--tests` keeps doctests and
+  examples out of the routine round. The heavy integration suites are opt-in
+  with `--features backend-tests`; `just test-backends` runs the ones the
+  product keeps (the recipe's comment is the keep/cut list and why), and
+  `just test-wgpu-linux` runs the wgpu selection on a Vulkan ICD. They all live
+  in the [`Justfile`](Justfile).
 - **Touching a crate the round does not cover** — anything off the product set
-  (`rlx-corpus`, `rlx-bench`, `rlx-lbm`, the solvers, the ONNX / PyTorch
-  importers, …): the routine round no longer speaks for it. The only departing
-  crates any gate runs at all are `rlx-corpus` (`check-corpus`) and `rlx-sparse`
-  (`test-gpu`, macOS); `rlx-bench`'s and `rlx-lbm`'s suites and, on Linux,
-  `rlx-sparse`'s have no gate anywhere. Run that crate's own suite
-  (`cargo test -p <crate>`, with `--features backend-tests` where its targets
-  sit behind that gate), and run `just test-workspace` before a sync — the
-  whole-set recipe still runs every member. `just check-product-set` fails when
-  a crate the product *does* link has fallen out of the round, or when the
-  round's normal graph adds a crate the build step does not compile; it will not
-  tell you about a crate that has left the product path.
+  (the other backends, the solvers, the ONNX / PyTorch importers, the tooling
+  crates, …): the routine round does not speak for it and no recipe builds it.
+  Run that crate's own suite (`cargo test -p <crate>`, with `--features
+  backend-tests` where its targets sit behind that gate) before a change to it.
+  `just check-product-set` fails when a crate the product *does* link is missing
+  from `default-members`, or when a default member is off the product's closure
+  without a clause.
 
 ## Before you start
 
@@ -146,11 +133,13 @@ through what doesn't apply rather than leaving it unchecked.
 
 ### What CI expects
 
-`just ci` is the full gate, but it includes GPU / ROCm steps most
-contributors can't run locally. Run what your hardware supports — at minimum
-`just fmt`, `just lint`, and `just test` — and let the project's CI cover the
-rest of the matrix. A red check on a path you couldn't run locally is expected;
-note it in the PR and a maintainer will help validate on the right hardware.
+`just ci` is the full gate and needs a wgpu adapter (the kept backend checks run
+with `RLX_REQUIRE_DEVICE=1`); on a host without one, `just require_device=0 ci`
+lets those checks skip themselves at the device probe instead of failing. Run
+what your hardware supports — at minimum `just fmt`, `just lint`, and `just test`
+— and let the project's CI cover the rest. A red check on a path you couldn't run
+locally is expected; note it in the PR and a maintainer will help validate on the
+right hardware.
 
 ### Review expectations
 

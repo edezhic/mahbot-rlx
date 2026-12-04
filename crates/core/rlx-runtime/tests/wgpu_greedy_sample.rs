@@ -48,7 +48,7 @@ fn greedy_sample_matches_host_argmax() {
         }
         let mut g = Graph::new("greedy");
         let x = g.input("logits", Shape::new(&[rows, 1, vocab], DType::F32));
-        let y = g.sample(x, 0, 1.0, 1.0, 0, Shape::new(&[rows, 1], DType::F32));
+        let y = g.sample(x, 0, 1.0, 0.0, 0, Shape::new(&[rows, 1], DType::F32));
         g.set_outputs(vec![y]);
         let got = Session::new(Device::Gpu)
             .compile(g)

@@ -118,11 +118,10 @@ gpu = ["cpu", "dep:rlx-wgpu", "rlx-wgpu/splat"]
 #
 # Deliberately no `rlx-sparse/metal` forward here: forwarding it made
 # rlx-sparse's own units compile with `feature = "metal"` but without the
-# `rlx-metal` extern, so `cargo test --workspace --features backend-tests` broke
+# `rlx-metal` extern, so a `--workspace` run with `--features backend-tests` broke
 # with `cannot find crate rlx_metal` in rlx-sparse. The sparse
-# kernel-registration tests are selected with the crate instead — `-p rlx-sparse`
-# (see the `test-gpu` / `test-mlx` recipes, which also keep the `metal`/`mlx`
-# gated modules of rlx-sparse compiled).
+# kernel-registration tests are selected with the crate instead (`-p rlx-sparse`
+# with its own `metal` feature, which also keeps the gated modules compiled).
 metal = ["cpu", "dep:rlx-metal"]
 
 # Apple MLX (unified memory); splat via CPU reference on host buffers. The MLX
@@ -319,8 +318,7 @@ rlx-compile = { workspace = true, features = ["training"] }
 # rlx-splat = { path = "../rlx-splat", version = "0.2.20", default-features = false, features = ["test-support", "io"] }
 # Downstream demonstration packages used in integration tests.
 # The sparse kernel-registration tests need rlx-sparse's `metal`/`mlx`; those
-# features are enabled by the recipes that run them (`just test-mlx` /
-# `just test-gpu` select `-p rlx-sparse`), not from here — a macOS-only
+# features are enabled by the command that runs them, not from here — a macOS-only
 # dev-dependency row is unioned into *every* test build on that host, which is
 # what pulled rlx-metal / rlx-mlx / the vendored MLX C++ build into a bare
 # `cargo test` (see the `metal` feature comment).

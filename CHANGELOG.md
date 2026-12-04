@@ -61,66 +61,62 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   wrong — `all` for every kernel, a shader's name for just that one — which is what
   makes a refusal's fallback demonstrable rather than asserted.
 
-- The routine test round runs the **product set**, not the whole contour: the
-  default members on `mahbot-inference`'s normal dependency closure at the
-  features the product builds with, plus `rlx-check` — the graph checker and
-  doctor, whose tests are that tool's only coverage. Thirty-four of the
-  fifty-five default members leave, each because the product does not link it
-  rather than because the round wanted fewer tests; `product_set` in the
-  `Justfile` states the selection once with a clause per departing crate, and
-  `default-members` is untouched, so the build, lint, doc and publish paths still
-  cover the whole contour and `just test-workspace` still runs every member. The
-  only gates that run a departing crate's suite are `check-corpus` (`rlx-corpus`,
-  in `just ci`) and `just test-gpu` (`rlx-sparse`, Darwin only, in
-  `ci-workspace`), so three surfaces have no gate anywhere, named as losses:
-  `rlx-bench`'s suite, `rlx-lbm`'s suite (its three graph targets included), and,
-  on the Linux rig, `rlx-sparse`'s suite. Everything else departing is the
-  whole-set recipe's, run before a sync. The round's test list loses 564 entries
-  and gains **none** on one macOS tree, all inside departing crates; on Linux
-  x86_64 one further body leaves for a feature,
-  `hetero::tests::real_cpu_cuda_split_matches_single`: it ran there only because
-  departing `rlx-collectives`' target-specific dev-dependency turned
-  `rlx-runtime`'s `cuda` on, and `just test-gpu`'s Linux arm runs it only where
-  `cargo check -p mahbot-rlx-runtime --features cpu,cuda,gpu` succeeds. The other
-  features the previous round resolved and this one does not —
-  `rlx-runtime/mdns`, `mahbot-rlx-libm/libm` — gate no test body. Apart from the
-  test-only `rlx-runtime/training` variant that `rlx-flow`'s
-  dev-dependency already forced, the kept crates are compiled in the variant the
-  product ships: `mahbot-rlx-pkg/zstd-native` is the one feature the round pins to
-  match `just build`'s resolution. Six of the departing crates still compile as
-  libraries — through `rlx-pkg/convert`, through `rlx-runtime/training`, and as
-  dev-dependencies of kept crates — so the cut is smaller than thirty-four crates
-  implies. At four jobs imposed on all three commands, same tree, same session,
-  after `just build`: the release arm falls from 439 s to 252 s on the heavier
-  edit (`touch crates/core/rlx-ir/src/lib.rs`) and from 34 s to 27 s on the
-  inference-crate edit; the two debug arms do not depend on the selection, so the
-  round as a whole is 291 s where the debug profile is already warm and 367 s
-  where it starts cold — their 102 s cold against 27 s warm is the whole
-  difference — against 554 s before. A second round compiles zero units.
-  `just check-product-set` (in `just ci`) is the drift guard: lists only, no
-  compilation, `--locked`, and it prints the round's three commands paste-ready.
+- **The default contour is the product's own normal dependency closure.**
+  `default-members` in `Cargo.toml` is the crates `mahbot-inference` reaches
+  through normal dependencies at the features it builds with, plus `rlx-check` by
+  a clause — the graph checker and doctor whose tests are their only coverage.
+  The other backends (metal, mlx, coreml, cuda, rocm, vulkan, oneapi, tpu, qnn,
+  fpga, cerebras, cortex-m, egpu) and the training, solver, other-format, tooling,
+  prelude and binding crates stay workspace members and stay addressable by name,
+  but a bare `cargo build` / `test` / `lint` and `just test` no longer build them.
+  The Justfile's contour comment is the one place the per-crate decision lives —
+  one clause per group, the reason it was protecting — and
+  `just check-product-set` fails when a product-closure crate leaves the contour
+  or a default member is off the closure without a clause. The routine round falls
+  to 36–51 s warm (50–76 s on a host contended by another workload) from 51–66 s;
+  the build directory from 89 GB to 35 GB (debug 72 → 16, release 10 → 14, debug
+  dependencies 55 → 13, release dependencies 7.9 → 12, examples 9.8 → 0).
+
+- **The kept backend checks have a named home.** `just test-backends` (in
+  `just ci`) builds and runs the backend and compiler integration targets
+  the product's graphs depend on — named by `--test` in the Justfile, with the
+  cut groups and their reasons beside them — and `just lint-kept` clippy-checks
+  the same selection. `just lint` no longer passes `backend-tests`, so the cut
+  targets are built by no routine recipe. `just check-test-record` (in `just ci`)
+  holds the record to the tree: every `backend-tests`-gated target of the contour
+  is kept, cut, or its own gate, and the counts the comment states are the counts
+  on disk.
+
+- **The Russian recognition bar reads one recording in the routine round.** It
+  reads `ru-a1` at the 100 s + 30 s window where the language rule's absence
+  shows a stray; the full three-recording set is the hand-run
+  `every_pinned_recording_comes_back_in_cyrillic` in `just test-product-checks`,
+  with its own 40 s window (`FULL_WINDOW_SECONDS`). The bar costs ~7 s in the
+  round, down from 24.3 s.
+
 - The routine test round compiles and runs only `#[test]`s. `just test` (both
   platforms) and the `restricted` arm of `just test-debug-verifier` pass
-  `--tests`, so the round compiles no doctest and builds no example; both are the
-  once-per-sync whole-set gate's — `just test-workspace` runs the doctests and
-  builds the examples, `just check-readme` the README's doctests — and
-  `scripts/publish.sh`'s before a release. (`just lint`'s `--all-targets` still
-  type-checks the examples; what left the loop is compiling them.) Rustdoc
-  recompiles its doctest targets on every run, so that phase was a per-take
-  cost — run on its own, 25.1 s in the release run and 5.3 s in the two debug
-  runs, 43 targets. Example compilation is post-edit weight instead: 20–24 s
-  after an edit, nothing once warm, and never executed. Same tree, same load, the
-  release phase fell from 47.3–58.5 s to 20.2–39.4 s, and the worst post-edit
-  case — `touch crates/core/rlx-ir/src/lib.rs`, then the round — is 134–242 s
-  depending on host load, at a peak build RSS of 5.1 GiB with no swap growth,
-  measured on a box already holding 4.9 GiB of swap. The round also lost both of
-  its job caps (the Darwin `-j 4` in `just test` and the hard-coded `-j 4` in
-  `test-debug-verifier`): cargo runs test binaries strictly one at a time, so a
-  cap cannot keep a GPU uncontended — ten back-to-back rounds of the new
-  selection showed none of the cross-binary contention recorded against the
-  `rlx-vulkan` target — and it cost 1.53× on a 335-crate build (339.9 s against
-  222.5 s). The `-j` caps that remain, in the whole-set and per-backend recipes,
-  bound compile and link parallelism.
+  `--tests`, so the round compiles no doctest and builds no example; the
+  whole-set run that did (`just test-workspace`) is gone with the contour. The
+  contour's remaining documentation examples have one home of their own —
+  `just check-doc-tests`, a `cargo test --release --doc` in `just ci` — and
+  `scripts/publish.sh`'s pre-flight runs the round's selection plus the kept
+  backend targets. Rustdoc recompiles its doctest targets on
+  every run, so that phase was a per-take cost — run on its own, 25.1 s in the
+  release run and 5.3 s in the two debug runs. Example compilation is post-edit
+  weight instead: 20–24 s after an edit, nothing once warm, and never executed.
+  Same tree, same load, the release phase fell from 47.3–58.5 s to 20.2–39.4 s,
+  and the worst post-edit case — `touch crates/core/rlx-ir/src/lib.rs`, then the
+  round — is 134–242 s depending on host load, at a peak build RSS of 5.1 GiB with
+  no swap growth, measured on a box already holding 4.9 GiB of swap. The round
+  also lost both of its job caps (the Darwin `-j 4` in `just test` and the
+  hard-coded `-j 4` in `test-debug-verifier`): cargo runs test binaries strictly
+  one at a time, so a cap cannot keep a GPU uncontended — ten back-to-back rounds
+  of the new selection showed none of the cross-binary contention recorded
+  against the `rlx-vulkan` target — and it cost 1.53× on a 335-crate build
+  (339.9 s against 222.5 s). The `-j` caps that remain, in `test-backends` and
+  `testf`, bound compile and link parallelism.
+
 - `mahbot-rlx-gguf`, `rlx-lbm` and `rlx-fdm` now build their `ir` feature by
   default, so a plain build, test and lint resolve one feature set instead of
   two. The feature is unchanged and still optional; its cost differs per crate.
@@ -142,6 +138,16 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   takes upstream's `default` back.
 
 ### Removed
+
+- The whole-set and per-backend recipes: `build-workspace`, `test-workspace`,
+  `lint-workspace`, `ci-workspace`, `ci-rig`, `test-gpu`, `test-vulkan`,
+  `test-rocm`, `test-mlx`, `test-qnn`, `test-fpga`, `test-cerebras`, `test-egpu`,
+  `test-fk`, `check-corpus` / `check-corpus-device`, `test-third-order-cpu` /
+  `test-third-order-gpu`, `check-bindings` / `check-binding-versions`,
+  `test-ffi-bindings`, `validate-metal-bindings`, `leak-check`, and the js /
+  torch / Apple / Android / demo rows. They built the crates and backends the
+  contour no longer reaches; the Justfile's contour comment names each group, the
+  gate it carried, and what it was protecting.
 
 - `transcribe::FILLER_SECONDS` — a fixed three seconds the placeholder guard applied over.
   The threshold is `CUT_SECONDS` now, so it moves with the piece length instead of refusing

@@ -17,14 +17,19 @@
 //! piece length costs was measured on the whole recordings, where the disclaimer is read too, and
 //! [`mahbot_inference::transcribe::CUT_SECONDS`]' note carries the `ru-a2` reading.
 //!
-//! The recordings are pinned whole by byte size and SHA-256, and a [`WINDOW_SECONDS`]-long
-//! window of each ([`WINDOW_START_SECONDS`] in) is read twice in one process: with its language
-//! held over the pieces, and on the arm that reads every piece on its own verdict
-//! (`MAHBOT_LANGUAGE=0`). The window is read in memory ([`Transcriber::transcribe`]); the file
-//! entry point belongs to the corpus run and the hand-run checks. The rule's own case is
-//! asserted, not printed: the arm without it must come back with a region in another script, and
-//! that span must come back in the recording's script with it, so a bar that has stopped seeing
-//! the case fails rather than passing by saying nothing.
+//! The routine round reads one recording — [`ROUTINE_RECORDING`]'s [`WINDOW_SECONDS`]-long
+//! window, the one that carries the rule's case. The whole pinned set is
+//! [`every_pinned_recording_comes_back_in_cyrillic`], at [`FULL_WINDOW_SECONDS`], which
+//! `just test-product-checks` runs and the routine round does not pay for.
+//!
+//! Either way a window ([`WINDOW_START_SECONDS`] in) is read twice in one process: with its
+//! language held over the pieces, and on the arm that reads every piece on its own verdict
+//! (`MAHBOT_LANGUAGE=0`). The recordings are pinned whole by byte size and SHA-256; the
+//! window is read in memory ([`Transcriber::transcribe`]), and the file entry point belongs
+//! to the corpus run and the hand-run checks. The rule's own case is asserted, not printed:
+//! the arm without it must come back with a region in another script, and that span must
+//! come back in the recording's script with it, so a bar that has stopped seeing the case
+//! fails rather than passing by saying nothing.
 //!
 //! Nothing is compared against an expected text: the bar is the script of what came back, so
 //! it holds for any recording in any language the model supports and is not tuned to what
@@ -61,12 +66,22 @@ const RECORDINGS: [(&str, u64, &str); 3] = [
     ),
 ];
 
-/// The window of each recording the bar reads: 100 s in, 40 s long. The rule's case sits at
-/// about 117 s in `ru-a1` — a piece the arm without the rule reads as English — so the window
-/// is placed around it; the whole recording would spend a minute and a half of a free device on
-/// one routine check.
+/// The window start both arms read: 100 s in. The rule's case sits at about 117 s in `ru-a1` —
+/// a piece the arm without the rule reads as English — so both windows are placed around it.
 const WINDOW_START_SECONDS: usize = 100;
-const WINDOW_SECONDS: usize = 40;
+
+/// The routine test's window length: 30 s. The whole recording would spend most of a routine
+/// round on one check.
+const WINDOW_SECONDS: usize = 30;
+
+/// The whole pinned set's window length: 40 s — the span the bar was pinned at before the
+/// routine round read one recording, kept so the round's shorter arm did not shorten the
+/// hand-run set.
+const FULL_WINDOW_SECONDS: usize = 40;
+
+/// The recording the routine test reads: `ru-a1`, the one whose window carries the rule's case.
+/// The other two are read by [`every_pinned_recording_comes_back_in_cyrillic`].
+const ROUTINE_RECORDING: usize = 0;
 
 /// The scripts the bar distinguishes. The bar is "the largest share of a region's letters is
 /// Cyrillic and no two scripts tie", so two buckets beside Cyrillic are enough to see a tie
@@ -154,17 +169,187 @@ fn the_bar_is_the_script_of_the_text() {
     }
 }
 
+/// What one recording's two arms said, for the bar to judge.
+struct Reading {
+    name: &'static str,
+    loose_read: usize,
+    strays_without: Vec<(usize, usize, String)>,
+    strays: Vec<(usize, usize, String)>,
+    lost: Vec<String>,
+}
+
+/// Read one recording's window through the product twice — with the recording's language held
+/// over its pieces, and on the arm that reads every piece on its own verdict — and return what
+/// each arm said.
+fn read_recording(
+    transcriber: &mut Transcriber,
+    (name, bytes, sha256): (&'static str, u64, &str),
+    window_seconds: usize,
+) -> Reading {
+    let path = paths::asr_samples().join(name);
+    verify(&path, bytes, sha256);
+    // The window, through the product's own entry point; the file is pinned whole above, so a
+    // window is a window of the pinned recording and not of whatever is there.
+    let audio = mahbot_inference::host::wav_mono_16k(
+        &path.to_string_lossy(),
+        WINDOW_START_SECONDS * RATE as usize,
+        window_seconds * RATE as usize,
+    )
+    .unwrap_or_else(|error| panic!("{name}: {error:#}"));
+    let held = transcriber
+        .transcribe(&audio, RATE)
+        .unwrap_or_else(|error| panic!("{name}: {error:#}"));
+    let loose = support::with_switch("MAHBOT_LANGUAGE", "0", || {
+        transcriber.transcribe(&audio, RATE)
+    })
+    .unwrap_or_else(|error| panic!("{name}, without the rule: {error:#}"));
+    // What each arm said in another script, with its text: the count is the bar and the text is
+    // what a failure has to name.
+    let strays_of = |out: &mahbot_inference::transcribe::Transcription| {
+        let mut strays = Vec::new();
+        for region in out.regions.iter().filter(|region| region.read) {
+            let text = region.text.as_deref().unwrap_or_default();
+            let at = format!(
+                "{:.3}–{:.3} s",
+                out.seconds(region.start),
+                out.seconds(region.end)
+            );
+            if let Err(why) = cyrillic_dominates(text) {
+                strays.push((region.start, region.end, format!("{at}: {why} — {text:?}")));
+            }
+        }
+        strays
+    };
+    // Never lose a reading: no span the arm without the rule read may come back unread with it —
+    // a disagreeing region turned unread would pass the bar by saying nothing. Spans, not region
+    // indexes: a re-read that gains a reading can split or join neighbouring regions, and that
+    // is the rule working, not a loss.
+    let covering = |start: usize, end: usize| {
+        held.regions
+            .iter()
+            .find(|region| region.read && region.start <= start && end <= region.end)
+    };
+    let lost: Vec<String> = loose
+        .regions
+        .iter()
+        .filter(|region| region.read)
+        .filter(|region| covering(region.start, region.end).is_none())
+        .map(|region| {
+            format!(
+                "{:.3}–{:.3} s",
+                loose.seconds(region.start),
+                loose.seconds(region.end)
+            )
+        })
+        .collect();
+    let strays_without = strays_of(&loose);
+    // The rule's own case, asserted: a span the arm without it read in another script comes back
+    // in the recording's script with it.
+    for (start, end, why) in &strays_without {
+        let fixed = covering(*start, *end).is_some_and(|region| {
+            cyrillic_dominates(region.text.as_deref().unwrap_or_default()).is_ok()
+        });
+        assert!(
+            fixed,
+            "{name}: the rule left {why} as it read it without the rule"
+        );
+    }
+    let duration_s = held.duration_s();
+    let regions = held.regions.len();
+    let read = held.regions.iter().filter(|region| region.read).count();
+    let loose_read = loose.regions.iter().filter(|region| region.read).count();
+    let strays = strays_of(&held);
+    println!(
+        "{name}: {duration_s:.1} s, {regions} regions, {read} read, {loose_read} without the \
+         rule, {} in another script without it, {} with it",
+        strays_without.len(),
+        strays.len()
+    );
+    Reading {
+        name,
+        loose_read,
+        strays_without,
+        strays,
+        lost,
+    }
+}
+
+/// The assertions every recording carries: the arm without the rule read something, no span it
+/// read came back unread, and nothing came back in another script.
+fn judge(reading: &Reading, failures: &mut Vec<String>) {
+    let Reading {
+        name,
+        loose_read,
+        lost,
+        strays,
+        ..
+    } = reading;
+    assert!(
+        *loose_read > 0,
+        "{name}: the product without the rule read nothing"
+    );
+    assert!(
+        lost.is_empty(),
+        "{name}: {} span(s) the arm without the rule read came back unread: {}",
+        lost.len(),
+        lost.join(", ")
+    );
+    for (_, _, why) in strays {
+        failures.push(format!("{name} {why}"));
+    }
+}
+
 /// A recording's own speech must come back in its own script.
 ///
-/// The bar reads a [`WINDOW_SECONDS`]-long window of each recording, [`WINDOW_START_SECONDS`] in,
-/// through the product twice — with the recording's language held over its pieces, and on the
-/// arm that reads every piece on its own verdict.
+/// The routine round reads one recording — [`ROUTINE_RECORDING`]'s window, the one that carries
+/// the rule's case — through the product twice, with the recording's language held over its
+/// pieces and on the arm that reads every piece on its own verdict. The whole pinned set is
+/// [`every_pinned_recording_comes_back_in_cyrillic`], which `just test-product-checks` runs.
 #[test]
 fn a_russian_recording_comes_back_in_cyrillic() {
     let _alone = alone();
-    // A tree without the recognition pair or the tagger is not a machine this check can run
-    // on: the shared reader names what is absent and the check skips. The recordings are named
-    // the same way, one path per file that is not there.
+    // A tree without the recognition pair or the tagger is not a machine this check can run on:
+    // the shared reader names what is absent and the check skips.
+    if support::pair_paths(Role::Recognition, &[CED_MODEL]).is_none() {
+        return;
+    }
+    let (name, ..) = RECORDINGS[ROUTINE_RECORDING];
+    let path = paths::asr_samples().join(name);
+    if !path.is_file() {
+        eprintln!(
+            "skip: {} — a recording's language was not checked",
+            path.display()
+        );
+        return;
+    }
+    let mut transcriber = Transcriber::open_product(support::ceiling_mib())
+        .unwrap_or_else(|error| panic!("the product's open: {error:#}"));
+    let reading = read_recording(
+        &mut transcriber,
+        RECORDINGS[ROUTINE_RECORDING],
+        WINDOW_SECONDS,
+    );
+    let mut failures = Vec::new();
+    judge(&reading, &mut failures);
+    assert!(
+        !reading.strays_without.is_empty(),
+        "{} came back in another script nowhere without the rule, so this check no longer sees \
+         the case it exists for: the material or the model moved",
+        reading.name
+    );
+    assert!(
+        failures.is_empty(),
+        "a recording came back with text in another script:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// The whole pinned set, at [`FULL_WINDOW_SECONDS`]: every recording's own speech must come back
+/// in its own script. Not paid on every round — `just test-product-checks` runs it.
+#[test]
+#[ignore = "the whole pinned set; `just test-product-checks` runs it"]
+fn every_pinned_recording_comes_back_in_cyrillic() {
+    let _alone = alone();
     if support::pair_paths(Role::Recognition, &[CED_MODEL]).is_none() {
         return;
     }
@@ -184,109 +369,17 @@ fn a_russian_recording_comes_back_in_cyrillic() {
     }
     let mut transcriber = Transcriber::open_product(support::ceiling_mib())
         .unwrap_or_else(|error| panic!("the product's open: {error:#}"));
-    let mut failures: Vec<String> = Vec::new();
+    let mut failures = Vec::new();
     let mut strays_without = 0usize;
-    for (name, bytes, sha256) in RECORDINGS {
-        let path = dir.join(name);
-        verify(&path, bytes, sha256);
-        // The window, through the product's own entry point; the file is pinned whole above, so
-        // a window is a window of the pinned recording and not of whatever is there.
-        let audio = mahbot_inference::host::wav_mono_16k(
-            &path.to_string_lossy(),
-            WINDOW_START_SECONDS * RATE as usize,
-            WINDOW_SECONDS * RATE as usize,
-        )
-        .unwrap_or_else(|error| panic!("{name}: {error:#}"));
-        let held = transcriber
-            .transcribe(&audio, RATE)
-            .unwrap_or_else(|error| panic!("{name}: {error:#}"));
-        let loose = support::with_switch("MAHBOT_LANGUAGE", "0", || {
-            transcriber.transcribe(&audio, RATE)
-        })
-        .unwrap_or_else(|error| panic!("{name}, without the rule: {error:#}"));
-        let read = held.regions.iter().filter(|region| region.read).count();
-        let loose_read = loose.regions.iter().filter(|region| region.read).count();
-        // What each arm said in another script, with its text: the count is the bar and the text
-        // is what a failure has to name.
-        let strays_of = |out: &mahbot_inference::transcribe::Transcription| {
-            let mut strays = Vec::new();
-            for region in out.regions.iter().filter(|region| region.read) {
-                let text = region.text.as_deref().unwrap_or_default();
-                let at = format!(
-                    "{:.3}–{:.3} s",
-                    out.seconds(region.start),
-                    out.seconds(region.end)
-                );
-                if let Err(why) = cyrillic_dominates(text) {
-                    strays.push((region.start, region.end, format!("{at}: {why} — {text:?}")));
-                }
-            }
-            strays
-        };
-        let strays = strays_of(&held);
-        let loose_strays = strays_of(&loose);
-        println!(
-            "{name}: {:.1} s, {} regions, {read} read, {loose_read} without the rule, \
-             {} in another script without it, {} with it",
-            held.duration_s(),
-            held.regions.len(),
-            loose_strays.len(),
-            strays.len()
-        );
-        // The rule is only ever checked against material the product actually read: an arm that
-        // came back with nothing would pass everything below by saying nothing.
-        assert!(
-            loose_read > 0,
-            "{name}: the product without the rule read nothing"
-        );
-        // Never lose a reading: no span the arm without the rule read may come back unread with
-        // it — a disagreeing region turned unread would pass the bar by saying nothing. Spans,
-        // not region indexes: a re-read that gains a reading can split or join neighbouring
-        // regions, and that is the rule working, not a loss.
-        let covering = |start: usize, end: usize| {
-            held.regions
-                .iter()
-                .find(|region| region.read && region.start <= start && end <= region.end)
-        };
-        let lost: Vec<String> = loose
-            .regions
-            .iter()
-            .filter(|region| region.read)
-            .filter(|region| covering(region.start, region.end).is_none())
-            .map(|region| {
-                format!(
-                    "{:.3}–{:.3} s",
-                    held.seconds(region.start),
-                    held.seconds(region.end)
-                )
-            })
-            .collect();
-        assert!(
-            lost.is_empty(),
-            "{name}: {} span(s) the arm without the rule read came back unread: {}",
-            lost.len(),
-            lost.join(", ")
-        );
-        // The rule's own case, asserted: a span the arm without it read in another script comes
-        // back in the recording's script with it.
-        for (start, end, why) in &loose_strays {
-            let fixed = covering(*start, *end).is_some_and(|region| {
-                cyrillic_dominates(region.text.as_deref().unwrap_or_default()).is_ok()
-            });
-            assert!(
-                fixed,
-                "{name}: the rule left {why} as it read it without the rule"
-            );
-        }
-        strays_without += loose_strays.len();
-        for (_, _, why) in strays {
-            failures.push(format!("{name} {why}"));
-        }
+    for recording in RECORDINGS {
+        let reading = read_recording(&mut transcriber, recording, FULL_WINDOW_SECONDS);
+        strays_without += reading.strays_without.len();
+        judge(&reading, &mut failures);
     }
     assert!(
         strays_without > 0,
-        "no recording came back in another script without the rule, so this check no longer \
-         sees the case it exists for: the material or the model moved"
+        "no recording came back in another script without the rule, so this check no longer sees \
+         the case it exists for: the material or the model moved"
     );
     assert!(
         failures.is_empty(),

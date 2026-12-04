@@ -14,7 +14,7 @@ semantics. Curated Public list: `just env-catalog`.
 | Deprecated | Use replace_with |
 
 **Registered names:** 840  
-**Unregistered mentions (migration leftovers):** 107
+**Unregistered mentions (migration leftovers):** 106
 
 ## Groups
 
@@ -1082,7 +1082,6 @@ Identifiers still appearing in the tree but not yet in the registry (docs, bench
 | `RLX_POW_SCALAR_FN` | `crates/backends/rlx-metal/src/kernels.rs` |
 | `RLX_PREFER_DEVICES` | `docs/backend-selection.md` |
 | `RLX_PROGRAM` | `crates/io/rlx-program/src/lib.rs` |
-| `RLX_QNN_HTP_LIB` | `Justfile` |
 | `RLX_QWEN3_F16_LM_HEAD` | `CHANGELOG.md` |
 | `RLX_QWEN3_NO_INPLACE_KV` | `CHANGELOG.md` |
 | `RLX_QWEN3_PARITY` | `CHANGELOG.md` |
@@ -1097,7 +1096,7 @@ Identifiers still appearing in the tree but not yet in the registry (docs, bench
 | `RLX_SDPA_DECODE_M1` | `crates/backends/rlx-metal/src/kernels.rs` |
 | `RLX_SGEMM_TILES` | `crates/backends/rlx-metal/src/kernels.rs` |
 | `RLX_SHFL_ALL_LANES` | `crates/backends/rlx-rocm/src/backend/run.rs` |
-| `RLX_SIM_DEVICE` | `Justfile` |
+| `RLX_SIM_DEVICE` | `scripts/apple-sim-runner.sh` |
 | `RLX_SIM_PLATFORM` | `scripts/apple-sim-runner.sh` |
 | `RLX_SKIP_WRITEBACK` | `docs/benchmarks/frameworks-and-backends.md` |
 | `RLX_STAGES` | `crates/backends/rlx-metal/src/apple_params.rs` |
@@ -1114,7 +1113,7 @@ Identifiers still appearing in the tree but not yet in the registry (docs, bench
 | `RLX_USE_MPS_GRAPH` | `crates/backends/rlx-metal/src/mps_graph.rs` |
 | `RLX_VERBSE` | `crates/core/rlx-ir/src/env_registry.rs` |
 | `RLX_VERSION` | `crates/core/rlx-ir/src/rlxmodel/mod.rs` |
-| `RLX_XCFRAMEWORK` | `Justfile` |
+| `RLX_XCFRAMEWORK` | `CHANGELOG.md` |
 | `RLX_ZZZZZZZZZZZZZZZZZZZZ` | `crates/core/rlx-ir/src/env_registry.rs` |
 
 ## Maintenance

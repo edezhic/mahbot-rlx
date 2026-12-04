@@ -1,5 +1,5 @@
 # device	component	version	hardware	result	date	notes
-# Written by `just toolchain-matrix --update` (scripts/toolchain_matrix.py); one row per
+# Written by `python3 scripts/toolchain_matrix.py --update`; one row per
 # (device, component, version, hardware) the matrix has actually run. `doctor` shows the
 # passing rows as "tested". Do not add rows for versions that were not run.
 cuda	driver	13.2	RTX 3080 Ti Laptop (sm_86)	pass	2026-10-27

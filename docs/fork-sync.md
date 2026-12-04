@@ -49,55 +49,31 @@ it, `--check` fails on any that disagrees, and `scripts/publish.sh` reads it fro
 the same file rather than restating it. See [fork-publishing.md](fork-publishing.md)
 for what the layer covers.
 
-## 3. The build contour stays narrow, and the round stays on the product
+## 3. The build contour is the product's closure
 
-The default build and lint set is CPU, wgpu and the non-backend crates. The
-Apple, NVIDIA, AMD, Intel, TPU and embedded backends are workspace members but
-are not built by default; the two browser-oriented crates and the Python binding
-are excluded outright. Upstream has no `default-members` narrowing at all, and a
-bare `cargo build` on its root manifest compiles every backend — a silent,
-expensive regression in the routine loop rather than in the product.
+The default build, lint and test set is `mahbot-inference`'s **normal
+dependency closure** at the features it builds with — the workspace crates
+recognition, synthesis, the tagger and the wake path actually reach — plus
+`rlx-check` by a clause. `default-members` in `Cargo.toml` is that set and the
+only list: the build step, the lint row and the round all name no package, so
+they select it. `just check-product-set` fails if a default member is off the
+closure without a clause, or if a product-closure crate is missing from
+`default-members`.
+
+Everything else is a member and stays addressable by name, but is out of the
+default build and out of every round. The per-group reason each left is the
+Justfile's contour comment (above `just test`) — that is the one place it lives.
+The two browser crates and the Python binding are `exclude`d outright, as
+before.
 
 New upstream members are added to `members` (they are new directories and cannot
-conflict); `default-members` and `exclude` stay exactly as they are, apart from
-the binding block below. The build, lint, doc and publish gates follow that
-narrowing: `just build` and `just lint` are bare, and `just build-workspace` /
-`just lint-workspace` are their once-per-sync whole-set counterparts. A gate over
-a crate that *is* in the contour (`check-corpus`, `test-third-order-cpu`,
-`check-rustdoc-contour`) belongs in the routine loop.
+conflict) and are out of the contour until someone lists them; a member that
+lands on the product's closure fails `check-product-set` and the list grows. A
+sync that reads the narrowing as a violation to revert is reading it wrong.
 
-`just test` is narrower still, and a sync takes that narrowing as it finds it.
-The round runs the **product set** — the default members on `mahbot-inference`'s
-normal dependency closure at the features it builds with, plus `rlx-check` by a
-clause, enumerated once as `product_set` in the Justfile with a clause for every
-default member that leaves. It is a recipe-level selection on purpose: compiling
-test harnesses for crates the product does not link is what made the round too
-expensive, and no cap is raised to fit it. `default-members` is unchanged by it —
-the build, lint, doc and publish paths still cover the whole contour, and
-`just test-workspace` still runs every member. `just check-product-set` (in
-`just ci`) is the gate over the list: every default member on the product's
-closure must be in it, and the round's normal graph must add no workspace crate
-the build step does not compile. An upstream *default* member that lands on the
-closure fails it and the list grows; one that drops off changes nothing, and a
-non-default member on the closure is printed as never covered. A sync that
-reads this narrowing as a violation to revert is reading it wrong.
-
-An excluded crate is out of the build, not out of the tree: nothing compiles it
-and no gate runs its tests, but files inside it are still read. `Cargo.toml`'s
-`exclude` comment is the authority on which ones and why; the short form is that
-two gates read into `crates/bindings/pyrlx` (`rlx-bindgen`'s `_pyrlx.pyi` and
-`bindings_release.py`'s `pyproject.toml`), two more follow links or rows out of
-it, and `just torch-import` runs its pure-Python front-end — so deleting the
-directory reddens four gates. Its `tests/` keeps one stub that asserts the
-exclusion, because a suite that needs the extension cannot run and a missing
-one makes `pytest` exit non-zero on an empty collection.
-
-`.github/workflows/pages.yml` is deleted, not narrowed: it builds the two browser
-crates for `wasm32`, whose `webgpu` / `webgl` features name `rlx-runtime/webgpu`,
-`rlx-runtime/browser` and `rlx-runtime/opengl` — features this fork's runtime does
-not carry, so the dependency does not resolve — and `Cargo.toml`'s `exclude`
-comment is the authority on why nothing builds those crates at all. A sync takes
-the deletion rather than the file.
+`just test` is the routine round: the contour's tests with `--tests` (no doctest,
+no example) plus the `restricted` arm of `test-debug-verifier`. It is the same
+selection as the build step, so there is no separate list to keep in step.
 
 Integration tests are gated the same way — upstream's wgpu targets are
 auto-discovered, which would silently join them to the routine `cargo test`:
@@ -108,67 +84,24 @@ python3 scripts/fork-test-gating.py --check  # gate: `just check-fork-layers`,
                                              # and the pre-commit hook when a manifest is staged
 ```
 
-Both gates are wired into `just ci` (through `check-fork-layers`) and into
-`scripts/git-hooks/pre-commit`, so a sync that forgets a layer fails the routine
-loop rather than the next release. `just ci` builds and lints the narrow contour
-and tests the product set. `just ci-workspace` *depends on* `ci` and adds the
-whole-set counterparts — `build-workspace`, `test-workspace`, `lint-workspace` —
-plus the whole-set recipes, so it cannot fall behind the routine gate the way a
-hand-kept parallel list does. It runs once, as a sync's own verification.
+`backend-tests` gates every integration target in the contour. Passing it is
+what builds them, so `just test` and `just lint` do not; the kept ones are built
+and run by `just test-backends`, which names them with `--test` and is in
+`just ci`. The cut ones are built by no routine recipe (the hand-run
+`test-debug-verifier full` builds rlx-ir's six, and `check-ops` runs two of
+them); the groups and their reasons are the comment beside `test-backends`, and
+`just check-test-record` (in `just ci`) is the gate that the record matches the
+tree — every gated target is kept, cut, or its own gate, and the counts the
+comment states are the counts on disk. `just test-wgpu-linux` runs the same kept
+wgpu selection on a Vulkan ICD in Docker.
 
-Two things that whole-set run does not cover by itself. `test-workspace` is
-`cargo test --workspace` with the `--exclude`s its recipe names, which builds
-each member at its *default* features, so a target behind
-`required-features = "backend-tests"` is still skipped — the wgpu integration
-suite among them. `test-gpu` is what builds those, which is why
-`ci-workspace` names it. `test-workspace` names one feature itself —
-`--features mahbot-inference/hand-run` — because that crate's twenty-three hand-run
-targets were part of the whole-set run before they were gated (its manifest says
-why), and a whole-set run that stopped reaching them would lose coverage without
-saying so.
-
-`ci-workspace` has to be green on whatever host a sync happens to run on. A gate
-that is red out of the box is not a gate — a sync reads the red as a regression
-and chases it — so every recipe it names needs nothing beyond the Rust toolchain
-and the contour's own devices, and a row that needs a toolkit or a device this
-fork does not ship is not in it. Those live in `ci-rig`, which `ci-workspace`
-does not name and a rig runs: `test-vulkan` (an `ash` instance needing a
-registered ICD), `test-rocm` (HIP), `leak-check` (`leaks`),
-`validate-metal-bindings` (`xcrun metal`), `test-libm` (a crates.io fetch — its
-comparison workspace depends on the real `libm`, which the root
-`[patch.crates-io]` shadows inside the workspace itself). Everything
-`ci-workspace` does name keeps `RLX_REQUIRE_DEVICE=1`: a backend that skips for
-want of a device must not report `ok`. Three of upstream's own tests likewise want
-MNIST IDX files at `RLX_MNIST_DIR`, so `test-workspace` skips them by name; the
-recipe names each and what it needs.
-
-`rlx-mlx-sys` / `rlx-mlx` stay members, but the fork does not ship the MLX
-backend — a permanent decision, not a reading of the checkout, and a vendored
-submodule happening to be present does not change it. So: the routine loop skips
-them (`default-members`), `test-workspace` runs neither, and the Apple rows of
-the GPU recipes name `metal` / `coreml` / `gpu` individually rather than `apple`,
-which implies `mlx`. The whole-set *build*, *lint* and *doc* recipes still cover
-them — the rule is that a member nothing ever compiles rots — and these had: the
-merge took upstream's `rlx_mlx_shim.cpp`, which passes a `window_size` argument
-that a newer MLX takes, over the vendored MLX v0.32.4 the crate pins, and nothing
-compiled it until `ci-workspace` did. The shim now matches the vendored signature.
-
-The binding block is the one exception to that rule. `rlx-bind`, `rlx-bindgen`,
-`rlx-capi`, `rlx-ffi`, `rlx-js`, `rlx-micro` and `rlx-model-plugin` stay members
-and stay addressable by name — `cargo build -p rlx-capi` resolves — but no
-routine or whole-set build, test or lint recipe selects them, and nothing under
-`crates/bindings/` is deleted or edited. The fork's product is a Rust library and
-its measurement binaries; nothing in either reaches a binding, and compiling the
-block was weight on every sync. The coverage this gives up is deliberate and was
-green, not a repair: the C ABI's FFI and Swift targets and the `rlx-js` /
-`rlx-bind` tests now run in no gate. The routine loop loses the two it had
-(`rlx-js`, `rlx-ffi`) through `default-members`; `bindings_excl` in the `Justfile`
-is what keeps the block out of the whole-set recipes. That is `--exclude` and
-never a pruned `members`: pruning would stop `cargo build -p rlx-capi` resolving.
-Two checks still read the block: `check-bindings` builds `rlx-bindgen` (and so
-`rlx-bind`) to render the derived files and diff them against the checked-in
-ones — the drift guard on generated files, once per sync — and
-`check-binding-versions` reads the manifests' version stamps.
+There is no whole-set build/test/lint gate. `build-workspace`, `test-workspace`,
+`lint-workspace`, `ci-workspace` and `ci-rig` were the runs that built the cut
+mass; a sync verifies with `just ci` (which includes `test-backends`) and the
+hand-run `just test-product-checks`. No routine path tests a departing member, so
+one can rot between syncs: a change that reaches one is tested by its own crate's
+command (`cargo test -p <crate>`, `--features backend-tests` where its targets
+need it), and the Justfile's contour comment is where its reason lives.
 
 ## 4. One implementation per job
 
@@ -536,10 +469,10 @@ trip must still be intelligible, and the wake path must not get worse.
 5. Re-apply the rename layer and the test gating (§2, §3).
 6. Regenerate what is generated and gate it: `docs/rlx-env-vars.md`,
    `docs/op-coverage.md`, license headers, the WGSL uniform-control-flow gate.
-7. Run the whole set once — `just ci-workspace`, or `just ci-rig` on a rig (§3) —
-   and the product checks the stand never runs: `just test-product-checks`, which
-   is the only thing that reaches those `#[ignore]`d tests. It is not part of
-   either gate: read what it says rather than expecting it green.
+7. Run `just ci` — the routine gate, including `test-backends` (§3) — and the
+   product checks the stand never runs: `just test-product-checks`, which is the
+   only thing that reaches those `#[ignore]`d tests. It is not part of the gate:
+   read what it says rather than expecting it green.
 8. Re-take the records whole at one digest (§8), and compare (§8).
 
 ## License

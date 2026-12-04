@@ -168,7 +168,7 @@ def cmd_versions(check: bool) -> int:
     for rel, old in drift:
         print(f"  {rel}: {old} → {version}" + ("" if check else " (written)"))
     if check and drift:
-        print(f"binding versions drift from the workspace ({version}); run: just sync-binding-versions")
+        print(f"binding versions drift from the workspace ({version}); run: python3 scripts/bindings_release.py versions")
         return 1
     print(f"binding versions: {version} ({len(VERSION_FIELDS)} manifests)")
     return 0

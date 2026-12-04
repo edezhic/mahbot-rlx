@@ -7,7 +7,7 @@
 
 Collect verdicts, then apply them:
 
-  RLX_KNOWN_FAILURES_REPORT=/tmp/kf.jsonl just test-gpu
+  RLX_KNOWN_FAILURES_REPORT=/tmp/kf.jsonl just test-backends
   python3 scripts/known-failures.py update /tmp/kf.jsonl --dry-run
   python3 scripts/known-failures.py update /tmp/kf.jsonl --issue owner/repo#N
 

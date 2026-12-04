@@ -1,5 +1,8 @@
 # FPGA / SystemVerilog export
 
+> This fork does not build `rlx-fpga` and ships none of the `just`
+> recipes below; run the crate's own `cargo` command instead.
+
 First-class **offline** export of an inference graph to SystemVerilog.
 This is an [`ExportTarget`](../crates/core/rlx-runtime/src/export.rs) /
 [`ExportSession`](../crates/core/rlx-runtime/src/export.rs), **not** a
@@ -23,14 +26,14 @@ the **forward** graph.
 ## Quick start
 
 ```sh
-just fpga-emit
-just fpga-emit HW=ecp5 TARGET=energy
-just fpga-mnist-demo   # refresh examples/mnist_sv/
-just test-fpga
+cargo run -q -p rlx-fpga --release --bin rlx-fpga-emit
+cargo run -q -p rlx-fpga --release --bin rlx-fpga-emit -- --target energy --hw ecp5
+cargo run -q -p rlx-fpga --release --example export_mnist   # refresh examples/mnist_sv/
+cargo test -p rlx-fpga --features backend-tests --release
 ```
 
 **Checked-in demo RTL:** [`crates/backends/rlx-fpga/examples/mnist_sv/`](../crates/backends/rlx-fpga/examples/mnist_sv/)
-(`top.sv`, `tb.sv`, layers, weights). Regenerate with `just fpga-mnist-demo`.
+(`top.sv`, `tb.sv`, layers, weights). Regenerate with `cargo run -q -p rlx-fpga --release --example export_mnist`.
 
 ### Rust — `ExportSession` (preferred)
 

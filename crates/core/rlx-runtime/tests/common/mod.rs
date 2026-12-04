@@ -122,8 +122,8 @@ impl Drop for GpuTestGuard {
 /// The opposite risk is that a skip is *silent*: a rig where the device should
 /// work reports `ok` for tests that never ran. `RLX_REQUIRE_DEVICE=1` turns
 /// every skip here into a failure. The GPU recipes in the `Justfile` set it for
-/// you — asking for `just test-gpu` is asserting a GPU is present — so opting
-/// back out is `just require_device=0 test-gpu`, and it is read with
+/// you — asking for `just test-backends` is asserting a GPU is present — so opting
+/// back out is `just require_device=0 test-backends`, and it is read with
 /// [`rlx_ir::env::flag`] so that `=0` actually means off.
 pub fn skip_unless_available(device: Device, label: &str) -> bool {
     // One implementation, in `rlx-ir`, because the backend crates need the same

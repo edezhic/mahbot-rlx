@@ -1,5 +1,9 @@
 # Language bindings
 
+> This fork ships no bindings and keeps none of the `just` binding
+> recipes below; `scripts/bindings_release.py` is the version tool. The
+> rest of this page is upstream reference.
+
 Every rlx binding — JavaScript (`rlx-js`), Python (`pyrlx`), C (`rlx-capi`),
 Swift, Go, Java, C#, Ruby, Julia and Zig, and whatever comes next — is
 generated from one place:
@@ -71,7 +75,7 @@ core function every binding calls), the reflected `manifest()`, the JS methods
 
 1. Add the IR builder in `rlx-ir` (see the op checklist in `AGENTS.md`).
 2. Add one row to `rlx-bind/src/table.rs`.
-3. Run `just gen-bindings` — it regenerates the C glue, `rlx.h`, Swift's
+3. Run `cargo run -q -p rlx-bindgen` — it regenerates the C glue, `rlx.h`, Swift's
    `GraphOps.swift`, the `Graph` section of `_pyrlx.pyi`, and
    [`bindings-api.md`](bindings-api.md).
 
@@ -79,8 +83,9 @@ rlx-js and pyrlx pick the row up with no edit. Two checks keep it that way:
 
 * `rlx-bind`'s `ir_drift` test fails when `rlx-ir` gains a public builder the
   table neither calls nor lists in `NOT_BOUND` with a reason.
-* `rlx-bindgen`'s `up_to_date` test (and `just check-bindings`, part of
-  `just ci`) fails when a generated file is stale.
+* `rlx-bindgen`'s `up_to_date` test (and `cargo run -q -p rlx-bindgen -- --check`) fails
+  when a generated file is stale. No recipe runs either; the binding block is out of
+  this fork's contour.
 
 ## The runtime API table
 
@@ -128,8 +133,8 @@ The table is a contract, checked from every side:
 2. Add its row to `api.idl`.
 3. Add the C function to `rlx-capi` (a few lines over the `rlx-bind` call;
    `arg::` readers in, `out::` writers out), and the JS and Python methods.
-4. `just gen-bindings` — the header, Swift and docs follow. `cargo test -p
-   rlx-bindgen`, the contract tests and `just check-bindings` fail until all
+4. `cargo run -q -p rlx-bindgen` — the header, Swift and docs follow. `cargo test -p
+   rlx-bindgen`, the contract tests and `cargo run -q -p rlx-bindgen -- --check` fail until all
    four languages have it.
 
 ## Runtime classes
@@ -227,7 +232,7 @@ it, write the six examples (`inference`, `training`, `loading`, `distributed`,
 and add the language there so `cargo test -p rlx-capi` runs its tests and
 examples. `native_or_docker` runs a language's script with its local
 toolchain, or (`RLX_TEST_DOCKER=1`) in its container image against a Linux
-build of the library (`just linux-capi-volume`); a language with no threads
+build of the library (the `linux-capi-volume` Docker step); a language with no threads
 runs the distributed example as three processes (`each_example_ranks`).
 
 **Natively** (a language with a Rust embedding story, like PyO3 or quickrs):

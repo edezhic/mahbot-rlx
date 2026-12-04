@@ -44,12 +44,15 @@
 #
 #   1. Pre-flight over the fork's own contour — the `default-members` selection
 #      in Cargo.toml, which already includes `mahbot-inference` — and nothing
-#      else: `cargo fmt --check`, `cargo clippy --all-targets --features
-#      backend-tests,hand-run -- -D warnings`, `cargo test --release
-#      --no-fail-fast --features backend-tests,hand-run`, each over that
-#      selection. Aborts if any fails. The out-of-scope backends are never built,
-#      so their test suites are never run: a defect in code this fork does not
-#      ship cannot stop a release.
+#      else: `cargo fmt --check`, `cargo clippy --lib --bins --tests --features
+#      hand-run -- -D warnings` and `cargo test --release --tests` over that
+#      selection, then the kept backend targets `just test-backends` runs (read
+#      from the Justfile, so the keep list has one home) — run and clippy-checked,
+#      under the same contract: the device is required and a kept target that runs
+#      zero tests fails. Aborts if any fails. The out-of-scope backends are never
+#      built and neither is the test mass the fork cut, so a defect in code this
+#      fork does not ship cannot stop a release. The documentation examples are
+#      `just check-doc-tests`'s, not this pre-flight's.
 #   2. Confirm prompt (skip with --yes; a run with nothing to read refuses).
 #   3. Per tier, publish each crate sequentially. After each crate:
 #        a. wait for the sparse index to report the new version
@@ -63,6 +66,13 @@
 #      cover exactly it, every name in it must be a workspace package, and every
 #      crate in it must be publishable — `validate_scope` enforces all three.
 #      Nothing else in the workspace is uploaded from here.
+#
+#      Two published crates are not in the pre-flight contour: `mahbot-rlx-nemo`
+#      and `mahbot-rlx-torch-ckpt` left `default-members` with the test-set cut.
+#      Their libraries still compile as dev-dependencies of `rlx-pkg`'s `convert`
+#      feature, but their own test suites and clippy targets are not gated before
+#      a release that uploads them. Removing them from `SCOPE` is a publication
+#      decision, not a test-set one, so they stay until the owner rules.
 #
 # Staging (no registry, no upload):
 #
@@ -830,20 +840,27 @@ if (( ! NO_GATE )); then
     bold "[1/3] cargo fmt --check (the fork's contour)"
     cargo fmt "${FMT_ARGS[@]}" -- --check
 
-    bold "[2/3] cargo clippy --all-targets --features backend-tests,hand-run -- -D warnings"
-    # `backend-tests` and `hand-run`: the default test selection is a fast smoke
-    # set; a release gate wants every target.
-    cargo clippy --all-targets --features backend-tests,hand-run -- -D warnings
+    bold "[2/3] cargo clippy --lib --bins --tests --features hand-run -- -D warnings"
+    # The routine gate's selection: no `backend-tests` (it would build the test
+    # mass this fork cut) and no `--all-targets` (examples and benches are not
+    # gates). `hand-run` keeps `mahbot-inference`'s hand-run targets type-checked.
+    cargo clippy --lib --bins --tests --features hand-run -- -D warnings
 
+    bold "[3/3] cargo test --release --tests, then the kept backend targets"
+    # The keep/cut record first: lists only, so a malformed selection fails here
+    # in milliseconds rather than after the tests below.
+    python3 scripts/check-test-record.py
     # --no-fail-fast: cargo stops at the first failing *binary* otherwise, so a
     # single early break hides every later crate's result. A release gate wants
     # the whole picture in one run; the non-zero exit still aborts the publish.
-    #
-    # --features backend-tests,hand-run: the default test selection is a fast
-    # smoke set; a release gate wants everything, so ask for the gated test
-    # targets back.
-    bold "[3/3] cargo test --release --no-fail-fast --features backend-tests,hand-run"
-    cargo test --release --no-fail-fast --features backend-tests,hand-run
+    cargo test --release --no-fail-fast --tests
+    # The kept backend correctness checks — run, then clippy-checked — through the
+    # same runner the two recipes use, so the selection, the device requirement
+    # and the zero-test guard are the recipe's and not a second copy of them.
+    # `RLX_REQUIRE_DEVICE=1` is forced here: an inherited `RLX_REQUIRE_DEVICE=0`
+    # would let every kept check skip itself and still print that the gates passed.
+    RLX_REQUIRE_DEVICE=1 scripts/kept-backends.sh
+    scripts/kept-backends.sh --lint
     green "Pre-flight gates passed."
 fi
 

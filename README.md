@@ -122,14 +122,14 @@ rlx = { version = "0.2", features = ["cpu", "metal"] }
 **Apple platforms.** macOS, iOS, tvOS and visionOS carry CPU + Metal +
 CoreML/ANE + MLX. **watchOS is CPU/Accelerate only** — it has no public Metal API
 and no CoreML runtime model-compile, so there is no backend to build there.
-`just check-apple` cross-compiles all four OSes (device *and* simulator) and
-`just test-apple-sim` runs the backend smoke + parity tests on all four
-simulators. Metal, MLX and wgpu skip on simulators — a headless `simctl spawn`
-exposes no Metal device — so they are validated on hardware instead: all four
-backends match the CPU reference at `max|Δ| = 1.49e-8` on an iPad Pro (iOS 26.5).
-tvOS, watchOS and visionOS hardware remains untested. See
-[`ios/README.md`](ios/README.md) for the slice matrix, the deployment floors, and
-packaging.
+Upstream verifies them by cross-compiling all four OSes (device *and* simulator)
+and by running the backend smoke + parity tests on all four simulators; this fork
+builds none of the Apple backends and runs neither gate. Metal, MLX and wgpu skip
+on simulators — a headless `simctl spawn` exposes no Metal device — so they are
+validated on hardware instead: all four backends match the CPU reference at
+`max|Δ| = 1.49e-8` on an iPad Pro (iOS 26.5). tvOS, watchOS and visionOS hardware
+remains untested. See [`ios/README.md`](ios/README.md) for the slice matrix, the
+deployment floors, and packaging.
 
 Convenience aggregates roll up the common setup for a target:
 `apple-silicon` (`cpu` + `metal` + `blas-accelerate`), `nvidia` (`cpu` +
@@ -656,17 +656,17 @@ core model-agnostic.
 ## Building from source
 
 ```sh
-cargo build --release                         # this fork's contour: cpu + wgpu
-cargo build --release --workspace             # every member, all backends
-cargo build --release --features metal,mlx    # apple silicon GPU
-cargo test  --release --workspace --features backend-tests,hand-run   # full workspace suite
+cargo build --release                    # this fork's contour: cpu + wgpu
+cargo build --release -p rlx-vulkan      # one departing member, by name
+cargo test  --release -p rlx-vulkan --features backend-tests
 ```
 
 A bare `cargo build` / `cargo test` at the root operates on this fork's
-`default-members` — `rlx-cpu`, `rlx-wgpu` and everything that is not a backend.
-The other backends stay members and stay addressable by name
+`default-members` — the product's normal closure: `rlx-cpu`, `rlx-wgpu` and
+everything recognition, synthesis, the tagger and the wake path reach. The other
+backends stay members and stay addressable by name
 (`cargo test -p rlx-vulkan --features backend-tests`); they are simply not
-compiled unless named or asked for with `--workspace`.
+compiled unless named, and no recipe builds them all.
 
 For Apple Silicon, MLX is a git submodule under `rlx-mlx-sys`:
 
@@ -755,11 +755,10 @@ until the kind moves from **common-ir** to **native**.
 
 ## Development workflow
 
-- **Fast local gate**: `just ci` (the whole-set build, the product-set test run —
-  a fast smoke gate over the crates the product links plus `rlx-check`; the heavy
-  integration suites are opt-in with `--features backend-tests` — lint, pyrlx
-  pytest). Its test step compiles no doctest and no example; `just test-workspace`
-  has both.
+- **Fast local gate**: `just ci` (the contour build, the product-set test run,
+  the kept backend correctness checks, lint). Its test step compiles no doctest
+  and no example; the heavy integration suites are opt-in with `--features
+  backend-tests`, and `just test-backends` runs the ones the product keeps.
 - **Always gate benches on throttle.** `scripts/check-throttle.sh` refuses
   to proceed under thermal pressure (`pmset -g therm`). Silent 10×
   slowdowns are a real failure mode on Macs. `--warn` mode for CI;
@@ -824,7 +823,7 @@ LAMB / Adafactor / SOAP / Muon / Sophia / MARS.
 | Apple CoreML / ANE (`Device::Ane`) | **164/187**; transformer block on-device (IR → MIL); Complex*/FftButterfly MIL; backward + on-device gradient training behind the `training` feature |
 | Native Vulkan (`Device::Vulkan`) | **170/187**; broad SPIR-V set (norms/fused/RNN/vision-bwd/I8 quant/FFT butterfly) + host/unfuse for specialty ops; C64 arithmetic; parity on MoltenVK / lavapipe |
 | Intel oneAPI (`Device::OneApi`) | **161/187**; OpenCL-C SPIR-V kernel set mirrors Vulkan depth when `RLX_ONEAPI_BUILD_KERNELS=1`; else CPU reference; DenseSolve stays HostOpDesc→LAPACK |
-| Qualcomm Hexagon (QNN)       | Codegen + FFI runtime (`Device::Hexagon`): on-device INT8/INT4 `QMatMul`, `DequantMatMul`, `FusedAttentionBlock`, persistent session + context-binary save/load; x86 HTP functional sim (`just qnn-htp-sim`) |
+| Qualcomm Hexagon (QNN)       | Codegen + FFI runtime (`Device::Hexagon`): on-device INT8/INT4 `QMatMul`, `DequantMatMul`, `FusedAttentionBlock`, persistent session + context-binary save/load; x86 HTP functional sim |
 | Cortex-M (INT8)              | Production: 96.6% MNIST on nRF52840 hardware  |
 | FPGA                         | First-class SystemVerilog / bitstream export (`rlx_runtime::export`, `pyrlx.export_fpga`); Int8/Int4/Fp4, soft-port RTL + ECP5 / iCE40 / Xilinx7 synth |
 | Reverse-mode AD              | Phase 1–9 complete; SelectiveScan, FusedTL    |

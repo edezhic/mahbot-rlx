@@ -3,34 +3,24 @@
 # Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 #
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Gate the routine round's selection against the product and the build step.
+"""Gate the routine round's selection against the product.
 
-`product_set` in the Justfile is the round's selection. Three lists, no
-compilation, every query `--locked` so none can rewrite `Cargo.lock`:
+The round runs the contour — `default-members` in `Cargo.toml`, which is the
+product set: `mahbot-inference`'s normal dependency closure plus `rlx-check` by
+a clause. This gate keeps the two in step. No compilation, every query
+`--locked` so none can rewrite `Cargo.lock`:
 
-  * every *default member* on `mahbot-inference`'s normal dependency closure is
-    in `product_set`. The closure is the product's own resolution, not a
-    manifest walk: `-e normal` drops dev-dependencies and build-dependencies, and
-    an optional dependency behind a feature the product never enables is off the
-    graph, so a crate reached only that way is not required. Turning a
-    dependency's default features off keeps it on the graph.
-  * the round's own normal closure holds no workspace crate the build step's
-    does not. `product_features` exists to match the build step's resolution; a
-    feature that pulled a crate into the round alone would be a new variant.
-    Dev-dependency crates, which a test build compiles and the build step never
-    does, are outside this walk.
-  * every `product_features` entry that names a package (`pkg/feat`) names one in
-    `product_set`, and the list is one comma-separated token with no spaces (the
-    round's recipe word-splits it), so a departing crate's feature or a stray
-    space fails here rather than in cargo when the round runs.
-
-One-directional by design: a product dependency the round does not cover is a
-failure; a round crate that has left the product path is not. Nothing here
-decides what the round *should* run, so it is not a narrowing gate.
-
-The closure also holds workspace members that are not default members; the round
-never covered them and does not now, so they are printed as never covered
-rather than failed.
+  * every default member is on the closure, except `rlx-check`, which a clause
+    keeps (the static graph checker and the doctor; its tests are their only
+    coverage). The closure is the product's own resolution, not a manifest walk:
+    `-e normal` drops dev-dependencies and build-dependencies, and an optional
+    dependency behind a feature the product never enables is off the graph, so a
+    crate reached only that way does not count. Turning a dependency's default
+    features off keeps it on the graph.
+  * every workspace crate on the closure is a default member. A crate the
+    product links must be in the round; one that is not is a silent narrowing.
+    The one exception is the `libm` shim: a dependency-only package with no
+    tests, which is not a root.
 
 It ends by printing the round's three commands at four jobs, so a caller that
 runs the round from outside this workspace takes its command line from the same
@@ -50,15 +40,6 @@ def fail(msg):
     sys.stdout.flush()
     print(msg, file=sys.stderr)
     return 1
-
-
-def justfile_list(name):
-    """Read a `name := "..."` string variable out of the Justfile."""
-    text = (ROOT / "Justfile").read_text()
-    m = re.search(rf'^{re.escape(name)} := "(.*)"$', text, re.MULTILINE)
-    if not m:
-        raise SystemExit(f'Justfile has no `{name} := "..."` variable')
-    return m.group(1)
 
 
 def cargo(*args):
@@ -103,83 +84,63 @@ def debug_commands():
     return out
 
 
-def main():
-    selection = justfile_list("product_set")
-    features = justfile_list("product_features")
-    if re.search(r"\s", features):
-        return fail("FAIL: `product_features` has whitespace, and the round's recipe "
-                    "word-splits it into separate arguments: write it as one "
-                    "comma-separated list with no spaces")
-    packages = re.findall(r"-p (\S+)", selection)
-    if selection.strip() != " ".join(f"-p {p}" for p in packages):
-        return fail("FAIL: `product_set` is not a sequence of `-p <package>` pairs: "
-                    "an entry without `-p` would become a test-name filter at run "
-                    "time and silently narrow the round")
-    # A bare feature name is valid cargo (it resolves against the selected roots),
-    # so only the `pkg/feat` form can name a package.
-    feature_pkgs = {f.split("/", 1)[0] for f in features.split(",") if "/" in f}
+# The one crate the contour keeps off the product's normal closure. The
+# docstring says why; the Justfile's contour comment states the same clause.
+KEPT_BY_CLAUSE = {"rlx-check"}
+# The one crate on the closure the round does not select: the `libm` shim, a
+# dependency-only package with no tests, so `cargo test -p libm` would run
+# nothing. It is not a root.
+NEVER_COVERED = {"libm"}
 
+
+def main():
     meta = json.loads(cargo("metadata", "--locked", "--no-deps", "--format-version", "1"))
     name_of = {p["id"]: p["name"] for p in meta["packages"]}
     members = {name_of[i] for i in meta["workspace_members"]}
     default_members = {name_of[i] for i in meta["workspace_default_members"]}
 
-    unknown = sorted(set(packages) - members)
-    if unknown:
-        return fail("FAIL: `product_set` names packages that are not workspace members "
-                    f"(cargo would reject the round): {' '.join(unknown)}")
-    stray = sorted(feature_pkgs - set(packages))
-    if stray:
-        return fail("FAIL: `product_features` names packages outside `product_set` "
-                    f"(cargo would reject the round): {' '.join(stray)}")
-
     product = closure("-p", "mahbot-inference")
-    build = closure(*[a for n in sorted(default_members) for a in ("-p", n)])
-    round_ = closure(*[a for n in packages for a in ("-p", n)],
-                     *(["--features", features] if features else []))
 
-    print("the round's selection (product_set):")
-    print(f"  {len(packages)} packages: {' '.join(sorted(packages))}")
-    print(f"  features: {features}")
+    print("the round's selection (the contour, `default-members`):")
+    print(f"  {len(default_members)} packages: {' '.join(sorted(default_members))}")
     print()
 
     covered = product & members
-    missing = sorted((covered & default_members) - set(packages))
-    never = sorted(covered - default_members)
-    extra = sorted((round_ - build) & members)
+    unexplained = sorted(default_members - covered - KEPT_BY_CLAUSE)
+    never = sorted(covered - default_members - NEVER_COVERED)
 
     print(f"product closure: {len(covered)} workspace crates, "
           f"{len(covered & default_members)} of them default members")
-    print("never covered (on the closure, not a default member — the round does not "
-          "select non-default members):")
-    for n in never or ["(none)"]:
-        print(f"  {n}")
     print()
 
-    if missing:
-        return fail("FAIL: default members on the product's closure are not in the "
-                    "round's selection:\n  " + "\n  ".join(missing) +
-                    "\n\nAdd them to `product_set` in the Justfile, or record in its "
-                    "comment why the crate leaves the round.")
-    if extra:
-        return fail("FAIL: the round's normal graph holds workspace crates the build "
-                    "step's does not, which is a new variant (a feature in "
-                    "`product_features`, a selected crate's features, or a package "
-                    "added to `product_set`):\n  " + "\n  ".join(extra))
+    if unexplained:
+        return fail("FAIL: default members off the product's closure and outside the "
+                    "clause:\n  " + "\n  ".join(unexplained) +
+                    "\n\nThese are default members the product does not reach. Remove "
+                    "them from `default-members`, or restore the product dependency that "
+                    "puts them back on the closure (or add one to `KEPT_BY_CLAUSE`).")
+    missing_clause = sorted(KEPT_BY_CLAUSE - default_members)
+    if missing_clause:
+        return fail("FAIL: the clause names crates that are not default members:\n  "
+                    + "\n  ".join(missing_clause))
+    if never:
+        return fail("FAIL: product-closure crates the round does not select:\n  "
+                    + "\n  ".join(never) +
+                    "\n\nA crate the product links must be in `default-members`; the "
+                    "round is the product set, not a subset of it.")
 
-    print("ok: every default member on the product's closure is in the round")
-    print("ok: the round's normal graph adds no workspace crate the build step's "
-          "does not hold")
+    print("ok: every default member is on the product's closure, or kept by the clause")
+    print("ok: every product-closure crate is a default member (the `libm` shim, a "
+          "dependency-only package, is the one exception)")
     print()
     print("paste-ready, the round's three commands at four jobs "
           "(the recipes cap none):")
-    # The release line is composed from the two variables rather than parsed out
-    # of the `test` recipe, whose body branches per platform; the debug commands
-    # below are parsed. Change this line whenever the recipe's flags change, and
-    # re-paste all three wherever they are run: this script keeps them faithful to
-    # the recipes, not to whatever the caller currently has.
-    print(f"cargo test --release -j 4 --tests {selection}"
-          + (f' --features "{features}"' if features else ""))
+    # The release line is composed from the recipe's flags rather than parsed out
+    # of `test`, whose body branches per platform; the debug commands below are
+    # parsed. Change this line whenever the recipe's flags change, and re-paste
+    # all three wherever they are run: this script keeps them faithful to the
+    # recipes, not to whatever the caller currently has.
+    print("cargo test --release -j 4 --tests")
     print("  on Linux, `just test` prefixes a `cargo build --tests --keep-going` "
           "with the same arguments and appends `-- --test-threads=N`")
     for c in debug_commands():

@@ -8,7 +8,7 @@ See `crates/core/rlx-autodiff/README.md` for the API and [`CHANGELOG.md`](../../
 # GPU parity (x³, relu, tanh, gelu, silu @ order 3)
 cargo test -p rlx-runtime --features cpu,apple,backend-tests --test third_order_gpu_parity
 ./rig.sh test-third-order-gpu   # CPU + CUDA decompose + wgpu on rig
-just test-third-order-gpu       # macOS: Apple backends; Linux: wgpu (+ CUDA decompose when built)
+cargo test -p rlx-runtime --release --features cpu,gpu,backend-tests --test third_order_gpu_parity   # Linux: wgpu
 ```
 
 ## Higher-order AD — status
@@ -45,7 +45,7 @@ What is in good shape today:
 - wgpu readback: pooled staging + copy fused into final compute submit; tiny (≤16 B) scalar
   outputs use persistent staging with `map_buffer_on_submit` fused into the copy submit
   (avoids post-submit `map_async` on MoltenVK).
-- Rig: `./rig.sh test-third-order-gpu` runs CPU + CUDA/WGPU parity (mirrors `just test-third-order-gpu`).
+- Rig: `./rig.sh test-third-order-gpu` runs CPU + CUDA/WGPU parity.
 - MLIP helpers, `hvp` / `directional_nth_grad`, pyrlx bindings.
 
 See also `rlx-autodiff/README.md` (API) and

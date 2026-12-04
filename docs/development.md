@@ -54,46 +54,41 @@ it, or wait out the 600 s idle timeout.
 
 ```sh
 just build          # build this fork's contour (bare `cargo build`; see Cargo.toml
-                    # `default-members`) — `just build-workspace` is every member
-                    # but the binding crates
-just test           # cargo test, fast smoke gate: the product set's unit tests
-                    # + the pool-width checks; integration targets: add
-                    # `--features backend-tests`
-                    # `--tests`: no doctest and no example is compiled —
-                    # `just test-workspace` keeps both, once per sync
-                    # it runs the `restricted` arm of `test-debug-verifier`;
-                    # the bare recipe is the hand-run `full` gate
-                    # also the *selection*: the product set — the default
-                    # members on `mahbot-inference`'s normal dependency closure
-                    # plus `rlx-check` by a clause, enumerated in the Justfile's
-                    # `product_set` with a clause for every default member that
-                    # leaves. Narrower than the contour: the Apple/CUDA/ROCm/NPU
-                    # backends were never in it.
-                    # `just check-product-set` fails if a product dependency is
-                    # missing from the list.
-just test-gpu       # Darwin: Metal/wgpu/CoreML + third-order. Linux: wgpu, CUDA
-                    # where it builds, and the ROCm rows. Every backend it builds
-                    # must have a device (`RLX_REQUIRE_DEVICE=1`)
-just test-vulkan    # the Vulkan rows, on a rig: needs an ICD this fork does not ship
-
+                    # `default-members` — the product's normal closure plus
+                    # `rlx-check`)
+just test           # the routine round: the contour's tests with `--tests`
+                    # (no doctest, no example), plus the `restricted` arm of
+                    # `test-debug-verifier`. `--tests` also selects the targets:
+                    # integration targets behind `required-features =
+                    # "backend-tests"` stay out. The selection is
+                    # `default-members` itself, and `just check-product-set`
+                    # keeps it the product's closure.
+just test-backends  # the kept backend/compiler correctness checks, by `--test`
+                    # name (the recipe's comment is the keep/cut list and why);
+                    # `RLX_REQUIRE_DEVICE=1`, so a device-less run fails
+just check-test-record  # the keep/cut record reconciles with the targets on disk
+just check-doc-tests    # the contour's documentation examples (the round skips them)
 just lint           # clippy (-D warnings) over the contour
+just lint-kept      # clippy (-D warnings) over the kept backend targets
 just fmt            # rustfmt
 just fmt-check      # rustfmt --check
 just install-git-hooks  # pre-commit auto-fmt + clippy
-just ci             # the routine gate: contour build + product-set tests +
-                    # fmt-check + clippy + the fork-only gates
-just ci-workspace   # the whole-set gate, once per upstream sync (depends on `ci`)
-just ci-rig         # `ci-workspace` plus the rows that need a toolkit of their
-                    # own: HIP, `leaks`, `xcrun metal`, musl, a Vulkan ICD
+just ci             # the routine gate: contour build + the contour's tests + the
+                    # kept backend checks (run and clippy-checked) + the keep/cut
+                    # record gate + the documentation examples + fmt-check +
+                    # clippy + the fork-only gates; needs a device, or run
+                    # `just require_device=0 ci` to let the kept backend checks
+                    # skip themselves at the device probe
 just throttle       # thermal gate before benchmarks
 ```
 
 Fmt/clippy are gated by git: `just install-git-hooks` installs a pre-commit
 hook (`scripts/git-hooks/pre-commit`) that runs `cargo fmt --all`, re-stages
 touched staged `.rs` files, then clippy; `just ci` runs `fmt-check` + `lint`.
-Neither names `--workspace`: the default selection is this fork's contour, and
-the whole set is the once-per-sync `just lint-workspace` — a `--workspace` in the
-routine loop would build every backend this fork does not ship.
+Neither names `--workspace`: the default selection is this fork's contour.
+There is no whole-set build/test/lint gate; `docs/fork-sync.md` §3 is the
+decision and `just test-product-checks` is the hand-run product check a sync
+reads.
 
 Before benchmarks: run `just throttle` or set `RLX_ALLOW_THROTTLE=1` for one-offs.
 Use `rlx_ir::Tick` for sub-ms timing in hot paths, not `Instant::now()`.
@@ -127,18 +122,6 @@ Env vars for pick/fallback: `RLX_DEVICE`, `RLX_DEVICE_CHAIN`, `RLX_DEVICES`,
 `just env-catalog` (or `cargo run -p rlx-ir --example env_catalog`).
 Exhaustive `RLX_*` inventory: [`docs/rlx-env-vars.md`](rlx-env-vars.md)
 (`just gen-rlx-env-vars`).
-
-## ROCm
-
-```sh
-just test-rocm                    # compile check + parity tests (skip without HIP)
-just test-hip-cpu-validate        # HIP-CPU kernel tests in Docker (linux-gnu only)
-cargo test -p rlx-runtime --features cpu,rocm,backend-tests --test rocm_op_parity
-```
-
-Pinned host I/O: `RLX_ROCM_PINNED_IO=1` (default on in graph exec mode, mirrors CUDA).
-
-HIP-CPU headers: `rlx-cuda/docker/vendor/HIP-CPU` (cloned inside Docker; gitignored). Run `just test-hip-cpu-validate` — not on the macOS host.
 
 ## Dispatch probes
 
@@ -182,13 +165,15 @@ us. Three pieces keep that from reaching users first:
 
 - **Version matrix** — `scripts/toolchain_matrix.toml` lists one run per
   (device, toolchain version, rig), each version installed side by side (its own
-  venv / toolkit dir). `just toolchain-matrix [--only xdna] [--update]` runs them
+  venv / toolkit dir). `python3 scripts/toolchain_matrix.py [--only xdna]
+  [--update]` runs them
   in a fresh `TMPDIR` each (cached kernel builds cannot leak between versions) and
   `--update` records the result in
   `crates/core/rlx-runtime/src/doctor/tested_toolchains.tsv`, which
   `cargo rlx doctor` shows as "tested". To cover a new release: install it next to
   the others, add a `[[run]]`, run with `--update`.
-- **Upstream watch** — `just toolchain-upstream` exits 1 when a project in the
+- **Upstream watch** — `python3 scripts/toolchain_matrix.py --upstream` exits 1
+  when a project in the
   spec has a release newer than anything tested. Run it nightly / before a release.
 - **Known issues** — `crates/core/rlx-runtime/src/doctor/known_issues.rs`: every
   resolved setup problem becomes an entry (symptom, cause, fix, and a `detect`
@@ -208,7 +193,7 @@ the test fails until the entry is removed. Format and options:
 
 ```sh
 just known-failures list
-RLX_KNOWN_FAILURES_REPORT=/tmp/kf.jsonl just test-gpu
+RLX_KNOWN_FAILURES_REPORT=/tmp/kf.jsonl just test-backends
 just known-failures update /tmp/kf.jsonl --dry-run
 ```
 
@@ -245,21 +230,6 @@ the host packed loop.
 Parity: `scan_unroll_parity`, `scan_backward_parity`,
 `gpu_filters_parity::…::iirfilt`.
 
-## FKL region fusion
-
-Resize prologue and batch region fusion: [`fk-fusion.md`](fk-fusion.md). Parity tests:
-
-```sh
-cargo test -p rlx-runtime --features cpu,metal,gpu,tpu,backend-tests --test fk_prologue_parity
-cargo test -p rlx-fusion fk_
-cargo test -p rlx-compile --lib fusion_pipeline::tests
-cargo test -p rlx-tpu --features backend-tests --test fk_pipeline --test hlo_match batch_elementwise
-cargo test -p rlx-metal --features backend-tests --test mps_graph_batch_region_lower
-cd crates/pyrlx && python3 -m pytest tests/test_fk_batch_native.py tests/test_fk_batch_primitive.py -q
-```
-
-Or `just test-fk` from the repo root.
-
 ## GPU backend source layout
 
 Large compile/run surfaces are split for navigation (public APIs unchanged):
@@ -290,14 +260,9 @@ Delete a file to force re-measurement. See [`backend-selection.md`](backend-sele
 
 ## Android
 
-JNI demo app: [`android/README.md`](../android/README.md).
-
-```sh
-just android-check          # cargo check for aarch64-linux-android (+ rlx-jni)
-just android-build          # NDK cross-build → app/src/main/jniLibs/arm64-v8a/
-just android-build -- --blas  # after ./android/build-openblas.sh
-just android-e2e            # emulator + instrumented tests
-```
+JNI demo app: [`android/README.md`](../android/README.md). The nested workspace
+has its own scripts (`android/ndk-env.sh`, `android/build.sh`, `android/e2e.sh`);
+this fork's Justfile no longer ships the `just android-*` wrappers.
 
 The `android` / `android-blas` features on `rlx` / `rlx-runtime` enable `cpu` +
 `gpu` (wgpu/Vulkan). OpenBLAS is optional via `OPENBLAS_LIB_DIR` (NDK has no

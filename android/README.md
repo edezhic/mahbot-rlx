@@ -69,8 +69,6 @@ From the repo root:
 
 ```bash
 ./android/build.sh
-# or
-just android-build
 ```
 
 This writes `android/app/src/main/jniLibs/arm64-v8a/librlx_jni.so`.
@@ -145,14 +143,16 @@ Cross-compile gate (needs NDK linker for a full link; `cargo check` is enough
 for IR/runtime):
 
 ```bash
-just android-check
+rustup target add aarch64-linux-android
+eval "$(./android/ndk-env.sh)"
+cargo check -p mahbot-rlx-runtime --no-default-features --features android --target aarch64-linux-android
+cargo check -p rlx --no-default-features --features android --target aarch64-linux-android
+cargo check --manifest-path android/rlx-jni/Cargo.toml --target aarch64-linux-android
 ```
 
 End-to-end on an emulator (build `.so`, APK, instrumented tests):
 
 ```bash
-just android-e2e
-# or
 ./android/e2e.sh
 ```
 

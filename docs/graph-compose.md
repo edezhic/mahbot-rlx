@@ -123,7 +123,7 @@ graph may be spliced into itself.
 `parallel` / `sequential` take two graphs; chain calls for more (both are
 associative). `Partition(graph, assign)` takes one part per node id
 (`node_count()` entries; leaves' entries are ignored). Swift and the other
-C-ABI languages are generated from the same rows (`just gen-bindings`).
+C-ABI languages are generated from the same rows (`cargo run -p rlx-bindgen`).
 
 ```python
 import pyrlx as rlx

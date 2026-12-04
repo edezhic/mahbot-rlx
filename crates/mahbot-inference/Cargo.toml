@@ -99,13 +99,10 @@ workspace = true
 bench = []
 # The twenty-three hand-run targets below. Every test in them is `#[ignore]`d, so a routine
 # `cargo test` would link and execute twenty-three binaries that run nothing and pay each
-# one's first-execution assessment; the contour has 82 test binaries behind
-# this feature and 59 without it (the stand's own is `test = false` above, so it is in
-# neither count). The feature is also what keeps them buildable, type-checked and
-# runnable: `just lint` and `just lint-mahbot` enable it, `just test-workspace`
-# enables it so the whole-set gate still reaches them, and each file's own doc
-# comment carries the command that runs it (`product_checks` names `just
-# test-product-checks`).
+# one's first-execution assessment. The feature is also what keeps them buildable,
+# type-checked and runnable: `just lint`, `just lint-mahbot` and `just test-product-checks`
+# enable it, and each file's own doc comment carries the command that runs it
+# (`product_checks` names `just test-product-checks`).
 hand-run = []
 
 [[bench]]

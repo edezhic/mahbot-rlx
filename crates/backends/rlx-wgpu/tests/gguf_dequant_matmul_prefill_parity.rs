@@ -29,8 +29,8 @@
 //!
 //! Cells are behind the existing `backend-tests` opt-in:
 //! `cargo test --release -p rlx-wgpu --features backend-tests --test
-//! gguf_dequant_matmul_prefill_parity -- --nocapture` (reached by `just test-gpu`
-//! on Darwin and by the Linux branch of that recipe). `-- --nocapture` is what
+//! gguf_dequant_matmul_prefill_parity -- --nocapture` (reached by `just
+//! test-backends`, and by `just test-wgpu-linux` on a Vulkan ICD). `-- --nocapture` is what
 //! makes the per-cell `[rlx-gguf-*]` evidence visible; without it the run prints
 //! none of it. Each cell's CPU reference is `rlx-cpu`'s
 //! `gguf_matmul_bt_dispatch_at` behind an ordinary `Device::Cpu` `Session`; the

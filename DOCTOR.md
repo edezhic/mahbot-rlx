@@ -438,10 +438,10 @@ rig). Each version is installed side by side (its own venv or directory); `env`
 selects it; `pass` is text the command must print in addition to exiting 0.
 
 ```sh
-just toolchain-matrix                          # run everything, print a table
-just toolchain-matrix --only xdna              # one device or component
-just toolchain-matrix --only mlir-aie --version 1.4.4
-just toolchain-matrix --update                 # record results in tested_toolchains.tsv
+python3 scripts/toolchain_matrix.py                          # run everything, print a table
+python3 scripts/toolchain_matrix.py --only xdna              # one device or component
+python3 scripts/toolchain_matrix.py --only mlir-aie --version 1.4.4
+python3 scripts/toolchain_matrix.py --update                 # record results in tested_toolchains.tsv
 ```
 
 Every run gets a fresh `TMPDIR`, so kernels compiled by one version can never be
@@ -455,7 +455,7 @@ with `--update`.
 ### Watching upstream
 
 ```sh
-just toolchain-upstream
+python3 scripts/toolchain_matrix.py --upstream
 ```
 
 compares each project in the spec's `[[upstream]]` list (mlir-aie, XRT) with the

@@ -1,5 +1,9 @@
 # Releasing the language bindings
 
+> This fork ships no bindings and keeps none of the `just` binding
+> recipes below; `scripts/bindings_release.py` does the version and
+> staging steps. The rest of this page is upstream reference.
+
 Every binding in [`crates/bindings/`](../crates/bindings/README.md) ships as a
 standalone package for its own ecosystem, with a prebuilt `librlx_capi`, so
 users need no Rust toolchain. Where the registry can pick a package per
@@ -12,8 +16,8 @@ registry is a manual, reviewed step**.
 `[workspace.package].version` in the root `Cargo.toml` is the only version.
 After bumping it:
 
-    just sync-binding-versions     # stamps it into every binding manifest
-    just check-binding-versions    # what CI runs; fails on drift
+    python3 scripts/bindings_release.py versions     # stamps it into every binding manifest
+    python3 scripts/bindings_release.py versions --check    # fails on drift; run it before a release
 
 `scripts/bindings_release.py` lists the 18 manifests that carry a version
 (package.json, gemspec, pubspec, csproj, pom.xml, …). Swift, Go, Lua, MATLAB and
@@ -71,7 +75,7 @@ Ruby has no CUDA gem (a platform gem cannot name a backend): point
 
 Every other binding still ships one archive with all five platforms' libraries.
 
-Locally, for the host platform only: `just package-bindings` (→ `./dist`).
+Locally, for the host platform only: `python3 scripts/bindings_release.py stage --natives <dir> --out dist --build` (→ `./dist`).
 
 ### Where a package looks for the library
 

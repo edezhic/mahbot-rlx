@@ -78,7 +78,11 @@ cargo test --manifest-path "$ROOT/rlx-jni/Cargo.toml" --features scalar
 echo "==> Android cross-compile gate"
 (
   cd "$REPO"
-  just android-check
+  rustup target add aarch64-linux-android
+  eval "$("$ROOT/ndk-env.sh")"
+  cargo check -p mahbot-rlx-runtime --no-default-features --features android --target aarch64-linux-android
+  cargo check -p rlx --no-default-features --features android --target aarch64-linux-android
+  cargo check --manifest-path "$ROOT/rlx-jni/Cargo.toml" --target aarch64-linux-android
 )
 
 if [[ "$USE_BLAS" -eq 1 ]]; then

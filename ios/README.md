@@ -30,13 +30,13 @@ the app target to copy in. Without it MLX links, reports itself available, and
 fails at first use with `Failed to load the default metallib`.
 
 **Validated on hardware** (iPad Pro 11-inch, iOS 26.5.2): Metal, CoreML/ANE, MLX
-and wgpu all match the CPU reference at `max|Δ| = 1.49e-8`. `just test-apple-sim`
+and wgpu all match the CPU reference at `max|Δ| = 1.49e-8`. The simulator gate
 cannot check those three — a headless `simctl spawn` exposes no Metal device, so
 they skip there. tvOS, watchOS and visionOS hardware is still untested.
 
-Everything above is verified by two gates: `just check-apple` cross-compiles
-each one, and `just test-apple-sim` **runs** the backend smoke + parity tests on
-all four simulators.
+Everything above is verified upstream by two gates: one cross-compiles each
+slice, and one **runs** the backend smoke + parity tests on all four simulators.
+This fork builds none of the Apple backends and runs neither gate.
 
 ## Build
 

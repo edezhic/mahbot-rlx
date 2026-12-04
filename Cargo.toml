@@ -169,12 +169,10 @@ members = [
 # Exclusion is what keeps them inert — their manifests inherit from this
 # workspace, so they do not resolve standalone either, and nothing can be built
 # inside them by accident. Files inside an excluded directory are still *read*:
-# four gates read into `crates/bindings/pyrlx` — `rlx-bindgen` regenerates its
-# `_pyrlx.pyi`, `scripts/bindings_release.py` reads its `pyproject.toml`,
-# `check-doc-links` follows links into it, and `check-rlx-env-vars` sources two
-# rows of `docs/rlx-env-vars.md` from the Python files that read them — and
-# `just torch-import` runs its pure-Python front-end. That is why the directory
-# stays rather than being deleted.
+# `check-doc-links` follows links into `crates/bindings/pyrlx`,
+# `check-rlx-env-vars` sources two rows of `docs/rlx-env-vars.md` from the Python
+# files that read them, and `scripts/bindings_release.py` reads its
+# `pyproject.toml`. That is why the directory stays rather than being deleted.
 #
 # Trade-off, accepted knowingly: `cargo -p rlx-web` / `-p rlx-webgl` /
 # `-p pyrlx` no longer resolve, the recipes that selected them are gone, and
@@ -191,98 +189,64 @@ exclude = [
 
 # ── Default selection (what a bare `cargo build` / `cargo test` operates on) ──
 #
-# This fork develops one GPU backend (`rlx-wgpu`), so the default contour is an
-# explicit enumeration instead of the whole member list. It is NOT `members` and
-# must not be read as it: every crate above stays a member and stays addressable
-# by name (`cargo test -p rlx-cuda --features backend-tests`). The selection is
-# the only form that does both — pruning `members` cannot narrow anything (a path
-# dependency inside the workspace directory becomes a member again), and
-# `exclude`-ing members outright would break those per-crate invocations.
+# The product's own normal dependency closure, plus `rlx-check` by a clause. It
+# is NOT `members` and must not be read as it: every crate above stays a member
+# and stays addressable by name (`cargo test -p rlx-cuda --features
+# backend-tests`). The selection is the only form that does both — pruning
+# `members` cannot narrow anything (a path dependency inside the workspace
+# directory becomes a member again), and `exclude`-ing members outright would
+# break those per-crate invocations.
 #
-# Deliberately in although the name suggests otherwise: the shared
-# `rlx-gpu-dispatch` / `rlx-gpu-host` crates and the `rlx-mlx-io` weight-layout
-# reader — none of them is a backend. A bare `cargo build` / `check` / `clippy`
-# covers these crates and no others.
+# In it: every workspace crate `cargo tree -p mahbot-inference -e normal` reaches
+# at the features the product builds with, plus `rlx-check` by a clause: the
+# static graph checker `cargo rlx check` and the doctor the fork's own documents
+# tell a maintainer to run. The closure also holds the `libm` shim (the patched
+# crates.io `libm`); it is a dependency-only package with no tests, so it is not a
+# root.
 #
-# The binding block is not in this contour — `docs/fork-sync.md` §3.
+# Out of it: the other backends, training and other products, the other
+# input-format readers and the hub, the tooling crates and the prelude — the
+# product's closure does not reach any of them. The per-group reason each one
+# left is the Justfile's contour comment (above `just test`), and
+# `docs/fork-sync.md` §3 is the same decision in prose. `just check-product-set`
+# fails if a default member leaves that closure without a clause.
 #
 # Trade-off, accepted knowingly: a crate added upstream lands silently OUTSIDE
 # this contour until it is listed here, and a member removed or renamed upstream
 # makes every bare invocation hard-error until it is dropped.
 default-members = [
-    # Core (no backend dependencies)
+    # The product and the compiler/runtime passes it runs through.
+    "crates/mahbot-inference",
     "crates/core/rlx-ir",
-    "crates/core/rlx-tensor",
     "crates/core/rlx-flow",
     "crates/core/rlx-fusion",
     "crates/core/rlx-unfuse",
     "crates/core/rlx-autodiff",
     "crates/core/rlx-compile",
     "crates/core/rlx-opt",
-    "crates/core/rlx-optim",
-    "crates/core/rlx-extend",
     "crates/core/rlx-driver",
-    "crates/core/rlx-collectives",
-    "crates/core/rlx-distributed",
-
-    # CPU backend
+    "crates/core/rlx-macros",
+    "crates/core/rlx-runtime",
+    # The two backends one run picks between, and the GPU support they keep.
     "crates/backends/rlx-cpu",
-
-    # wgpu backend + the GPU support crates it and the CPU backend keep
     "crates/backends/rlx-wgpu",
     "crates/backends/rlx-gpu-dispatch",
     "crates/backends/rlx-gpu-host",
-
-    # Proc macros
-    "crates/core/rlx-macros",
-
-    # Runtime (user-facing, feature-gated) and the prelude crate
-    "crates/core/rlx-runtime",
-    "crates/rlx",
-
-    # MahBot inference: the fork's own subject (stand, transcription corpus and
-    # wake-word bench)
-    "crates/mahbot-inference",
-
-    # IO / weight formats
+    # Model-file and weight-format readers on the closure.
     "crates/io/rlx-gguf",
-    "crates/io/rlx-gguf-convert",
-    "crates/io/rlx-bake",
     "crates/io/rlx-pkg",
-    "crates/io/rlx-hub",
-    "crates/io/rlx-mlx-io",
     "crates/io/rlx-dduf",
-    "crates/io/rlx-torch-ckpt",
-    "crates/io/rlx-nemo",
-    "crates/io/rlx-onnx",
-    "crates/io/rlx-onnx-proto",
-    "crates/io/rlx-onnx-import",
-    "crates/io/rlx-onnx-conformance",
-    "crates/io/rlx-torch-import",
-    "crates/io/rlx-text",
-
-    # Downstream packages (registered against the custom-op scaffold)
-    "crates/numerics/rlx-sparse",
-    "crates/numerics/rlx-linalg",
-    "crates/numerics/rlx-peft",
-    "crates/numerics/rlx-rng",
-    "crates/numerics/rlx-vq",
-    "crates/numerics/rlx-fdm",
-    "crates/numerics/rlx-lbm",
-    "crates/numerics/rlx-rl",
-    "crates/numerics/rlx-bbo",
-    "crates/numerics/rlx-umap",
-    "crates/numerics/rlx-geo",
-    "crates/numerics/rlx-fem",
-
-    # Tooling
-    "crates/tooling/rlx-bench",
-    "crates/tooling/rlx-opscope",
-    "crates/tooling/rlx-hwprofile",
-    "crates/tooling/rlx-check",
-    "crates/tooling/rlx-corpus",
-    "crates/tooling/rlx-megakernel",
+    "crates/io/rlx-mlx-io",
+    # The numerics the graphs use: exp/log/tanh, libm, the FFT, argmax/top-k.
+    "crates/numerics/rlx-fastmath",
+    "crates/numerics/rlx-libm",
+    "crates/numerics/rlx-linux-ref",
+    "crates/numerics/rlx-pocketfft",
+    "crates/numerics/rlx-search",
+    # The warm-tier activation kernels both backends link.
     "crates/tooling/rlxsl",
+    # Off the closure, kept by a clause: the static graph checker.
+    "crates/tooling/rlx-check",
 ]
 
 # ── Sanitizer / debug profiles (plan #41) ────────────────────────
@@ -311,11 +275,11 @@ incremental = false
 # ── Workspace-wide lint posture (plan #17) ─────────────────────
 #
 # Tightens the bar without going to "deny all the things." Crates can
-# locally `#[allow(...)]` for genuinely-needed exceptions. Pair with
-# `cargo clippy --all-targets --features backend-tests -- -D warnings` in CI —
-# bare, because the default selection is this fork's contour (see
-# `default-members` above). The whole set is `just lint-workspace`, run once per
-# upstream sync; `just lint` is the routine gate and names no `--workspace`.
+# locally `#[allow(...)]` for genuinely-needed exceptions. `just lint` is the
+# routine gate: `cargo clippy --lib --bins --tests --features hand-run -- -D
+# warnings` over this contour (the default selection, named above). It passes no
+# `backend-tests`; the kept gated targets are clippy-checked by `just lint-kept`
+# and compiled and run by `just test-backends`.
 #
 # Not yet enabled (would generate ~1000 warnings to fix in one go):
 #   missing_docs / unsafe_op_in_unsafe_fn / clippy::pedantic.

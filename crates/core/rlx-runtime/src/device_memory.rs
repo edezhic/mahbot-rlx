@@ -220,8 +220,8 @@ mod tests {
     /// without a Metal device legitimately reports — so a probe that had silently
     /// degraded to `None` would look exactly like such a host. Where a
     /// Metal-backed backend this build contains is instantiable, the read must
-    /// produce a figure. `just test-gpu` runs with one, and `RLX_REQUIRE_DEVICE=1`
-    /// turns that pair from a skip into a failure.
+    /// produce a figure. This is a lib test, so it runs in `just test`; on a host
+    /// where the compiled backend cannot be instantiated it skips.
     #[cfg(all(target_vendor = "apple", not(target_os = "watchos")))]
     #[test]
     fn a_usable_apple_gpu_backend_implies_a_figure() {
