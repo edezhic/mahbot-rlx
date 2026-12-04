@@ -1988,6 +1988,16 @@ mod tests {
             !body.contains("Negatives by voice") && !body.contains("Positives by voice"),
             "{body}"
         );
+        // Each table is set off by a blank line: without one, GFM swallows the voice
+        // table's header and rule into the metric table above and truncates every row.
+        assert!(
+            body.contains("\n\n| voice | phonetic near-misses"),
+            "the voice table is not set off from the metric table:\n{body}"
+        );
+        assert!(
+            body.contains("\n\n| voice | detected"),
+            "the positive table is not set off from the negative one:\n{body}"
+        );
         assert!(
             body.contains(
                 "| enrolled | 2/56 (3.6 %) | 1/40 (2.5 %) | 0/8 (0.0 %) | 3/104 (2.9 %) |"

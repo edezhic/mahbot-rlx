@@ -4,51 +4,51 @@
 |---|---|
 | corpus | 1956 clips |
 | negatives | 1161 clips · 1144 speech · 11 voices · 17 non-speech |
-| negative overall (pooled speech) | 54/1144 (4.7 %) |
+| negative overall (pooled speech) | 26/1144 (2.3 %) |
 | non-speech | 0/17 (0.0 %) |
-| positives (pooled) | 61/550 (11.1 %) |
-| false accepts | 2 events · 2.4773/h over VAD-active speech (0.807 h) · 1.8756/h over wall-clock audio (1.066 h) · one event = 1.2386/h |
+| positives (pooled) | 48/550 (8.7 %) |
+| false accepts | 1 events · 1.2387/h over VAD-active speech (0.807 h) · 0.9378/h over wall-clock audio (1.066 h) · one event = 1.2387/h |
 | derived point | floor 0.7500 · fire factor 0.3520 · static bar 1.0560 · reset 0.3344 |
-| wall clock | 521.7 s |
-| peak resident | 936.3MiB |
+| wall clock | 618.9 s |
+| peak resident | 315.8MiB |
 | peak resident (GPU) | not measured |
 
 | voice | phonetic near-misses (56) | unrelated sentences (40) | wake phrase inside a sentence (8) | overall (104) |
 |---|---|---|---|---|
-| enrolled | 31/56 (55.4 %) | 11/40 (27.5 %) | 2/8 (25.0 %) | 44/104 (42.3 %) |
+| enrolled | 18/56 (32.1 %) | 4/40 (10.0 %) | 0/8 (0.0 %) | 22/104 (21.2 %) |
 | voice01 | 0/56 (0.0 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 0/104 (0.0 %) |
 | voice02 | 0/56 (0.0 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 0/104 (0.0 %) |
 | voice03 | 0/56 (0.0 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 0/104 (0.0 %) |
 | voice04 | 2/56 (3.6 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 2/104 (1.9 %) |
 | voice05 | 0/56 (0.0 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 0/104 (0.0 %) |
-| voice06 | 1/56 (1.8 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 1/104 (1.0 %) |
+| voice06 | 0/56 (0.0 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 0/104 (0.0 %) |
 | voice07 | 0/56 (0.0 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 0/104 (0.0 %) |
 | voice08 | 0/56 (0.0 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 0/104 (0.0 %) |
 | voice09 | 0/56 (0.0 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 0/104 (0.0 %) |
-| voice10 | 6/56 (10.7 %) | 0/40 (0.0 %) | 1/8 (12.5 %) | 7/104 (6.7 %) |
-| pooled over 11 voices · 104 clips each | 40/616 (6.5 %) | 11/440 (2.5 %) | 3/88 (3.4 %) | 54/1144 (4.7 %) |
+| voice10 | 2/56 (3.6 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 2/104 (1.9 %) |
+| pooled over 11 voices · 104 clips each | 22/616 (3.6 %) | 4/440 (0.9 %) | 0/88 (0.0 %) | 26/1144 (2.3 %) |
 
 | voice | detected | of | rate |
 |---|---|---|---|
-| enrolled | 46 | 50 | 92.0 % |
-| voice01 | 0 | 50 | 0.0 % |
+| enrolled | 39 | 50 | 78.0 % |
+| voice01 | 2 | 50 | 4.0 % |
 | voice02 | 0 | 50 | 0.0 % |
 | voice03 | 0 | 50 | 0.0 % |
-| voice04 | 0 | 50 | 0.0 % |
+| voice04 | 1 | 50 | 2.0 % |
 | voice05 | 0 | 50 | 0.0 % |
-| voice06 | 7 | 50 | 14.0 % |
+| voice06 | 2 | 50 | 4.0 % |
 | voice07 | 0 | 50 | 0.0 % |
 | voice08 | 0 | 50 | 0.0 % |
 | voice09 | 0 | 50 | 0.0 % |
-| voice10 | 8 | 50 | 16.0 % |
-| pooled over 11 voices · 50 clips each | 61 | 550 | 11.1 % |
+| voice10 | 4 | 50 | 8.0 % |
+| pooled over 11 voices · 50 clips each | 48 | 550 | 8.7 % |
 
-_Measured 2026-11-09 14:06 UTC._
+_Measured 2026-12-04 11:51 UTC._
 - machine: arm64 · Apple M3 Pro
 - device: Apple M3 Pro (Metal)
 - profile: release
-- load: 0.90 · 1.54 · 2.21 (1m · 5m · 15m)
-- code: ec916ae4 change-sha256 664a09f94975d73d
+- load: 8.23 · 8.93 · 8.95 (1m · 5m · 15m)
+- code: ca66bd56 tree-sha256 48459a5be7c20fc0 (SHA-256 of the tree's content, not a difference from the commit: every file git tracks or lists as untracked and not ignored is read (ignored build output is not; a tracked file deleted from the worktree is marked absent); in Rust sources comments are stripped (literals respected), `#[cfg(test)]` and `#[cfg(all(test, ...))]` items are cut, and whitespace outside literals is collapsed; `*.md`, `tests`, `tests.rs`, `crates/backends/rlx-mlx-sys` and writer temporaries are left out; an unreadable file leaves the digest unavailable)
 - command: cargo bench -p mahbot-inference --features bench --bench wake_word -- --report <file>
 - run: complete
 - memory: resident

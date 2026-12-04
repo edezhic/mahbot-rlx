@@ -836,8 +836,12 @@ fn speed_perturbation(samples: &[f32], sample_rate: u32, factor: f32) -> Vec<f32
     resample_audio(samples, effective_rate, sample_rate)
 }
 
-/// Linear-interpolation resample with a three-tap anti-aliasing prefilter on
-/// downsampling — the arithmetic the enrolment conditioning was measured with.
+/// Linear-interpolation resample with a three-tap prefilter on downsampling — the
+/// arithmetic the enrolment conditioning was measured with, and not the crate's rate
+/// conversion ([`crate::host::resample`]): a perturbation's own aliasing is part of the
+/// augmentation, and moving this arithmetic would move every conditioned clip. Its one
+/// caller stretches 16 kHz audio to 0.92 speed, which arrives here as 14720 -> 16000 —
+/// upward, where the prefilter never runs.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,

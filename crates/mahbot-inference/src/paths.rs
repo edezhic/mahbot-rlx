@@ -65,8 +65,10 @@ pub fn wake_corpus() -> PathBuf {
 }
 
 /// The recordings the ordinary test round pins: a few minutes of speech each, in one
-/// language, in the recognition path's own rate and width. Nothing in the product reads
-/// them — they are the material [`crate::transcribe`]'s language rule is checked on.
+/// language, in the recognition path's own rate and width, plus the one wideband
+/// recording — `goldsworthy-48k-en.wav`, native 48 kHz — the rate conversion's
+/// folded-band reading is taken from. Nothing in the product reads them: they are the
+/// material [`crate::transcribe`]'s language rule is checked on.
 #[must_use]
 pub fn asr_samples() -> PathBuf {
     root().join("asr-samples")

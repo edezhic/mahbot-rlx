@@ -596,7 +596,9 @@ pub(super) fn record_inputs(cfg: &BenchConfig, report: &Value) -> String {
 /// once, in the provenance bullets above. The rows themselves are the [`Rows`] the
 /// console prints, so the report is walked once for both surfaces.
 fn push_voice_tables(body: &mut String, rows: &Rows<'_>) {
-    let mut header = String::from("| voice |");
+    // A table of its own: the metric table above it ends on its last row, so the blank
+    // line between them is what keeps the two apart in GFM.
+    let mut header = String::from("\n| voice |");
     let mut rule = String::from("|---|");
     for category in Category::SPEECH {
         header.push_str(&format!(

@@ -814,9 +814,12 @@ impl Transcriber {
         }
         let samples = audio.len();
         // Refused before the buffers exist: the 16 kHz length this input will
-        // occupy, which a source far below 16 kHz makes far more than its own count.
+        // occupy, which a source far below 16 kHz makes far more than its own count —
+        // and, when it has to be converted, the caller's input at its own rate, which is
+        // not that count at all.
         let projected = samples.saturating_mul(RATE as usize) / sample_rate as usize;
-        self.ceiling(projected, 0, None)?;
+        let source = if sample_rate == RATE { 0 } else { samples };
+        self.ceiling(projected, source, 0, None)?;
         // The audio only has to be copied when it needs converting or lifting:
         // an hour of 16 kHz input that is already loud enough is read where it is.
         let converted;
@@ -1014,30 +1017,38 @@ impl Transcriber {
     pub fn transcribe_file(&mut self, path: &Path) -> Result<Transcription> {
         let name = path.display().to_string();
         // Refused from the header, before the file is read: what the input will
-        // occupy at [`RATE`] plus the file's own bytes, against the run's resident-set
-        // ceiling. A file too large to hold is a diagnostic here rather than an
-        // allocation the guard stops, and the length in it is the one the header
+        // occupy at [`RATE`], the file's own bytes, and — when the file is not already
+        // at [`RATE`] — its own frames beside the converted copy, against the run's
+        // resident-set ceiling. A file too large to hold is a diagnostic here rather than
+        // an allocation the guard stops, and the length in it is the one the header
         // declares, which is also what the read is bounded by.
         let (rate, frames) =
             host::wav_header(&name).with_context(|| format!("reading the header of `{name}`"))?;
         let projected = usize::try_from(frames.saturating_mul(u64::from(RATE)) / u64::from(rate))
             .unwrap_or(usize::MAX);
         let disk = std::fs::metadata(path).map_or(0, |file| file.len());
-        self.ceiling(projected, disk, Some(path))?;
+        let source = if rate == RATE {
+            0
+        } else {
+            usize::try_from(frames).unwrap_or(usize::MAX)
+        };
+        self.ceiling(projected, source, disk, Some(path))?;
         let audio = host::wav_mono_16k(&name, 0, projected.saturating_add(1))
             .with_context(|| format!("reading `{name}`"))?;
         self.transcribe(&audio, RATE)
     }
 
-    /// Refuse an input the run cannot hold, naming both figures: the call's own
-    /// whole-input buffers (`samples` of f32 audio, the tagger's log-mel over them,
-    /// and `disk` bytes of the file being read) against the run's resident-set
-    /// ceiling. Called before those buffers are allocated, so an impossible input is
-    /// a diagnostic rather than an allocation the guard stops.
-    fn ceiling(&self, samples: usize, disk: u64, path: Option<&Path>) -> Result<()> {
-        let need = self.need(samples, disk);
+    /// Refuse an input the run cannot hold, naming every figure the sum holds: the
+    /// call's own whole-input buffers (`samples` of f32 audio at [`RATE`], the tagger's
+    /// log-mel over them, and `disk` bytes of the file being read), the input at its own
+    /// rate beside its converted copy while it is converted (`source`, zero when it
+    /// already arrives at [`RATE`]), and what the call runs beside them. Called
+    /// before those buffers are allocated, so an impossible input is a diagnostic rather
+    /// than an allocation the guard stops.
+    fn ceiling(&self, samples: usize, source: usize, disk: u64, path: Option<&Path>) -> Result<()> {
+        let need = self.need(samples, source, disk);
         if need > self.ceiling {
-            return Err(self.too_large(need, samples, path, disk));
+            return Err(self.too_large(need, samples, source, path, disk));
         }
         Ok(())
     }
@@ -1049,7 +1060,12 @@ impl Transcriber {
     /// ([`Tagger::mel_thread_bytes`]), the mask thread's stack and detector when the
     /// input is long enough to spawn it, and the rotary memo the process keeps
     /// ([`host::rope_memo_bytes`]).
-    fn need(&self, samples: usize, disk: u64) -> u64 {
+    ///
+    /// `source` is the input's own sample count when it arrives at another rate than
+    /// [`RATE`] (and zero when it is already there): a conversion holds the input at its
+    /// own rate beside the output the `samples` term above already counts, so it adds one
+    /// buffer, not two — a 48 kHz input is three times the audio it becomes.
+    fn need(&self, samples: usize, source: usize, disk: u64) -> u64 {
         let frames = samples / self.tagger.samples_per_frame().max(1);
         let mask = if samples >= MASK_OVERLAP_SAMPLES {
             MASK_STACK_BYTES as u64
@@ -1057,6 +1073,7 @@ impl Transcriber {
             0
         };
         disk.saturating_add(samples as u64 * 4)
+            .saturating_add(source as u64 * 4)
             .saturating_add(self.tagger.mel_bytes(frames))
             .saturating_add(self.tagger.mel_thread_bytes(samples))
             .saturating_add(mask)
@@ -1065,12 +1082,14 @@ impl Transcriber {
 
     /// The one refusal the ceiling gives, so an input refused before its conversion
     /// and one refused as a file say the same thing — and the `need` figure it prints
-    /// is the one that was just compared with the ceiling, named the way it was summed
-    /// (the file's own bytes are part of it only when a file is being read).
+    /// is the one that was just compared with the ceiling, named the way it was summed:
+    /// the file's own bytes only when a file is being read, and the input at its own
+    /// rate only when it arrives at another one.
     fn too_large(
         &self,
         need: u64,
         samples: usize,
+        source: usize,
         path: Option<&Path>,
         disk: u64,
     ) -> anyhow::Error {
@@ -1080,8 +1099,17 @@ impl Transcriber {
         };
         let disk = if disk > 0 {
             format!(
-                " and the file's own bytes ({:.0} MiB) while it is read",
+                ", and the file's own bytes ({:.0} MiB) while it is read",
                 disk as f64 / 1048576.0
+            )
+        } else {
+            String::new()
+        };
+        let source = if source > 0 {
+            format!(
+                ", and the input at its own rate ({:.0} MiB) beside its converted copy while \
+                 it is converted",
+                source as f64 * 4.0 / 1048576.0
             )
         } else {
             String::new()
@@ -1089,7 +1117,7 @@ impl Transcriber {
         anyhow::anyhow!(
             "{name} of {:.0} s ({samples} samples at {RATE} Hz) needs ~{} MiB of host memory — \
              its audio, its tagger log-mel, and the threads and rotary memo the call runs \
-             beside them{disk} — past the run's {} MiB resident-set ceiling",
+             beside them{disk}{source} — past the run's {} MiB resident-set ceiling",
             samples as f64 / f64::from(RATE),
             need / (1024 * 1024),
             self.ceiling / (1024 * 1024),
