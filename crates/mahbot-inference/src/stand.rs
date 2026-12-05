@@ -257,22 +257,25 @@ pub fn main_entry() {
         marker: ROW_CHILD,
         total: ROWS.len(),
         name: |index| ROWS[index].name,
-        measure: |index, bounds| measure(&ROWS[index], bounds),
+        measure: |index, bounds, deadline| measure(&ROWS[index], bounds, deadline),
         print: print_rows,
         compose: |readings| Ok((table(readings), inputs_note(readings))),
     });
 }
 
-/// Measure one row in this process, under the bounds this run resolved.
-fn measure(row: &Row, bounds: Bounds) -> Result<Reading> {
+/// Measure one row in this process, under the bounds this run resolved and beating the
+/// run's stall clock at each of the row's work items.
+fn measure(row: &Row, bounds: Bounds, deadline: &Deadline) -> Result<Reading> {
     match row.surface {
-        Surface::Recognition { samples, witness } => recognition(row, samples, witness, bounds),
+        Surface::Recognition { samples, witness } => {
+            recognition(row, samples, witness, bounds, deadline)
+        }
         Surface::Synthesis {
             text,
             digest,
             samples,
-        } => synthesis(row, text, digest, samples),
-        Surface::Listening { audio, witness } => listening(row, audio, witness, bounds),
+        } => synthesis(row, text, digest, samples, deadline),
+        Surface::Listening { audio, witness } => listening(row, audio, witness, deadline),
     }
 }
 
@@ -331,6 +334,7 @@ fn recognition(
     samples: Option<usize>,
     witness: &str,
     bounds: Bounds,
+    deadline: &Deadline,
 ) -> Result<Reading> {
     let recording = corpus::pinned(RECOGNITION_RECORDING)?;
     let cache = cold::Cache::over_models_root()?;
@@ -339,8 +343,10 @@ fn recognition(
     cache.evict()?;
     let t = Stopwatch::start();
     let mut transcriber = Transcriber::open_product(bounds.max_rss_mib)?;
+    deadline.beat();
     let cold = call(&mut transcriber, &recording, limit)?;
     let cold_ms = t.ms();
+    deadline.beat();
     // The warm column's state, taken rather than assumed: the files the cold arm opened,
     // then the memory reading — so the reading's bitmaps are not in the footprint — then
     // what the cold arm left of them in the cache. The arm afterwards is measured against
@@ -351,6 +357,7 @@ fn recognition(
     let t = Stopwatch::start();
     let warm = call(&mut transcriber, &recording, limit)?;
     let warm_ms = t.ms();
+    deadline.beat();
     let re_read = warm_checked(row, &cache, &held)?;
     cold_warm(row, cold.regions == warm.regions, "regions");
     let digest = answer_digest(&warm);
@@ -425,20 +432,29 @@ fn answer_digest(out: &transcribe::Transcription) -> String {
 }
 
 /// One text through the product's synthesis call, cold and then warm.
-fn synthesis(row: &Row, text: &str, witness: u64, witness_samples: usize) -> Result<Reading> {
+fn synthesis(
+    row: &Row,
+    text: &str,
+    witness: u64,
+    witness_samples: usize,
+    deadline: &Deadline,
+) -> Result<Reading> {
     let cache = cold::Cache::over_models_root()?;
     cache.evict()?;
     let t = Stopwatch::start();
     let pair = Arc::new(Pair::of_role(Role::Synthesis)?);
     let mut engine = Synthesis::new(pair)?;
+    deadline.beat();
     let cold = engine.synthesize(text, SYNTH_SEED)?;
     let cold_ms = t.ms();
+    deadline.beat();
     let opened = loader::take_opened();
     let memory = report::Memory::take();
     let held = cache.reading(opened)?;
     let t = Stopwatch::start();
     let warm = engine.synthesize(text, SYNTH_SEED)?;
     let warm_ms = t.ms();
+    deadline.beat();
     let re_read = warm_checked(row, &cache, &held)?;
     cold_warm(
         row,
@@ -492,10 +508,9 @@ fn listening(
     row: &Row,
     audio: Audio,
     witness: reference::WakeWitness,
-    bounds: Bounds,
+    deadline: &Deadline,
 ) -> Result<Reading> {
     let cache = cold::Cache::over_models_root()?;
-    let deadline = Deadline::new(bounds.timeout_secs);
 
     cache.evict()?;
     // Outside the timed arm: reading the recording is input preparation, not what the row
@@ -509,6 +524,7 @@ fn listening(
     let enrollment = enrolment::stand(&pair)?;
     let mut listener = Listener::new(pair);
     listener.bring_up()?;
+    deadline.beat();
     let cold = session(&mut listener, &enrollment, &samples, deadline)?;
     let cold_ms = t.ms();
     let opened = loader::take_opened();
@@ -633,7 +649,7 @@ fn session(
     listener: &mut Listener,
     enrollment: &wake::Enrollment,
     samples: &[f32],
-    deadline: Deadline,
+    deadline: &Deadline,
 ) -> Result<reference::WakeWitness> {
     let mut stream = DetectionStream::paired(enrollment.clone());
     stream.feed(samples, listener, deadline, "wake word")?;

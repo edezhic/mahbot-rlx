@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use serde_json::json;
 
-use crate::guard::Bounds;
+use crate::guard::{Bounds, Deadline};
 use crate::measurements;
 use crate::report::{self, Stopwatch};
 use crate::run::{self, Reading};
@@ -108,19 +108,22 @@ fn print_rows(rows: &[Reading]) {
 
 /// Measure one recording in this process: open the product, transcribe the file
 /// cold (the process starts with no models loaded), then again warm.
-fn measure(index: usize, bounds: Bounds) -> Result<Reading> {
+fn measure(index: usize, bounds: Bounds, deadline: &Deadline) -> Result<Reading> {
     let (name, _, _) = files()[index];
     let path = pinned(name)?;
 
     let t = Stopwatch::start();
     let mut transcriber = Transcriber::open_product(bounds.max_rss_mib)?;
+    deadline.beat();
     let cold = transcriber.transcribe_file(&path)?;
     let cold_ms = t.ms();
+    deadline.beat();
     let memory = report::Memory::take();
 
     let t = Stopwatch::start();
     let warm = transcriber.transcribe_file(&path)?;
     let warm_ms = t.ms();
+    deadline.beat();
     if cold.regions != warm.regions {
         eprintln!("transcription-corpus: {name}: the cold and warm calls differ (regions)");
     }

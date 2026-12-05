@@ -8,7 +8,7 @@
 //! It is not a measurement — no thresholds, no report, no record — and its only
 //! job is to leave the cache holding every clip a measurement needs and the 16 kHz
 //! span cut each clone is built from, to say how many clips it reused and how many it
-//! rendered, and to exit. The one-hour measurement bound does not apply, and the build
+//! rendered, and to exit. The measurement's stall bound does not apply, and the build
 //! refuses a `--timeout`: an empty cache takes hours on purpose. The safety guards do
 //! apply: the exclusive lock, the resident-set ceiling, the swap-growth ceiling and
 //! the free-memory floor, with the guard thread watching them while a clip renders.
@@ -67,7 +67,7 @@ fn run() -> Result<()> {
     // Resolved before the guard: the generation names the manifest that a stopped
     // build records as well as the one a completed build writes.
     let inputs = super::config::pin_inputs(&cfg)?;
-    // No wall-clock stop: this is the deliberate render, not a measurement.
+    // No stall stop: this is the deliberate render, not a measurement.
     let deadline = Deadline::unbounded();
     let ceiling = MemoryCeiling::with_swap_growth(cfg.max_rss_mib, cfg.swap_growth_mib);
     if let Some(note) = ceiling.unarmed() {
@@ -85,7 +85,7 @@ fn run() -> Result<()> {
     let account = Arc::new(account);
     let watchdog = match Watch::install(
         "wake-word corpus build",
-        deadline,
+        deadline.clone(),
         ceiling,
         true,
         {
@@ -115,7 +115,7 @@ fn run() -> Result<()> {
 
     eprintln!(
         "[wake-word build] models {} · corpus {} · cache {} · {} verification voices · \
-         ceiling {} MiB · swap growth {} MiB · no wall-clock bound (a build is not a \
+         ceiling {} MiB · swap growth {} MiB · no stall bound (a build is not a \
          measurement) · lock {}",
         cfg.models.display(),
         cfg.corpus.display(),
@@ -126,7 +126,7 @@ fn run() -> Result<()> {
         cfg.lock.display()
     );
 
-    match render(&cfg, &inputs, &progress, &account, deadline, ceiling) {
+    match render(&cfg, &inputs, &progress, &account, &deadline, ceiling) {
         Ok((clips, stats)) => {
             watchdog.finish();
             account.finish(clips, stats)
@@ -341,7 +341,7 @@ fn render(
     inputs: &Inputs,
     progress: &Arc<Mutex<Progress>>,
     account: &Account,
-    deadline: Deadline,
+    deadline: &Deadline,
     ceiling: MemoryCeiling,
 ) -> Result<(usize, SynthStats)> {
     let (asr, tts) = open_pairs(cfg)?;

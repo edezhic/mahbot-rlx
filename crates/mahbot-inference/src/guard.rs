@@ -2,15 +2,18 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The two guards every heavy run carries: a wall-clock stop and a resident-set
-//! ceiling. A synthesized clip, a corpus file and a detection chunk check the
-//! deadline, and a clip or a corpus file also checks the cheap process figure, so
-//! a run that is out of time or out of memory stops at the next work item instead
-//! of at the end. The system figures (swap growth and the machine's free
-//! memory) cost a system call and a subprocess, so they belong to phase and file
-//! boundaries — and to `Watch`, the guard thread, which is what makes the stop hard: it
-//! ends the process at the deadline even when a single device call is blocked, after
-//! running the caller's own stop action (the bench writes its report there).
+//! The two guards every heavy run carries: a progress stop and a resident-set
+//! ceiling. A synthesized clip, a corpus file and a detection chunk beat the
+//! deadline at every work-item boundary, and a clip or a corpus file also checks
+//! the cheap process figure, so a run that has stalled or is out of memory stops at
+//! the next work item instead of at the end. The stop is a stall watchdog, not a
+//! wall-clock price: it fires when no work item has completed for the bound, so a
+//! slow host is never mistaken for a hung run, however long the run takes. The
+//! system figures (swap growth and the machine's free memory) cost a system call
+//! and a subprocess, so they belong to phase and file boundaries — and to `Watch`,
+//! the guard thread, which is what makes the stop hard: it ends the process when
+//! the run has stalled even when a single device call is blocked, after running the
+//! caller's own stop action (the bench writes its report there).
 //!
 //! The swap arm reads this process's own swap-ins wherever a host reports them and the
 //! machine's used swap where it does not; [`MAX_SWAP_GROWTH_MIB`] states which host produces
@@ -32,30 +35,23 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
 use crate::report;
 
-/// Default wall-clock stop. With the corpus in place — the normal case, since it
-/// is built once, deliberately — a measured eleven-voice run finishes well inside
-/// this bound, most of its wall clock going to the two clip-stream phases and the
-/// real-audio sweep.
-///
-/// Building the corpus is a separate operation with no wall-clock bound of its
-/// own, and a measurement never renders: a cache short of a clip stops and names
-/// the build instead of starting that synthesis. The bound is not raised to fit a
-/// build into a measurement either — a run given a larger one produces no recorded
-/// measurement.
+/// Default stall bound, in seconds: how long a run may go without completing a work
+/// item. It is never raised to fit a build into a measurement — a run given a larger
+/// one produces no recorded measurement.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 3_600;
 
 /// Default resident-set ceiling. It leaves room for the mapped models and the one
 /// synthesis pipeline a run holds beside them on an 18 GiB machine, while still
 /// aborting before the machine starts swapping. The record's peak is the platform's
 /// footprint, which is not this ceiling; a corpus build carries the same guards and
-/// no wall clock.
+/// no stall bound.
 pub const DEFAULT_MAX_RSS_MIB: u64 = 6_144;
 
 /// Swap growth, in MiB, above which the run stops, unless
@@ -152,7 +148,7 @@ pub fn max_rss_mib() -> Result<u64> {
     whole_env("MAHBOT_MAX_RSS_MIB", DEFAULT_MAX_RSS_MIB)
 }
 
-/// The wall-clock stop a run is under, in seconds — `MAHBOT_TIMEOUT_SECS`, or
+/// The stall bound a run is under, in seconds — `MAHBOT_TIMEOUT_SECS`, or
 /// [`DEFAULT_TIMEOUT_SECS`]. The bench resolves the same variable in its own input
 /// table, through the same parser.
 ///
@@ -196,7 +192,7 @@ pub const EXIT_STOPPED: i32 = 75;
 /// between a partial report and a fatal exit.
 #[derive(Debug)]
 pub enum Abort {
-    /// The wall-clock stop expired.
+    /// The progress stop: no work item completed within the bound.
     Timeout { phase: &'static str, secs: u64 },
     /// A memory figure passed its ceiling.
     Memory {
@@ -239,7 +235,7 @@ impl std::fmt::Display for Abort {
         match self {
             Self::Timeout { phase, secs } => write!(
                 f,
-                "the `{phase}` phase exceeded the {secs} s wall-clock stop"
+                "the `{phase}` phase made no progress for {secs} s — the run is stalled"
             ),
             Self::Unreadable { phase, detail } => write!(
                 f,
@@ -271,30 +267,64 @@ impl std::fmt::Display for Abort {
 
 impl std::error::Error for Abort {}
 
-/// A wall-clock stop shared by every phase.
-#[derive(Clone, Copy)]
+/// A progress stop shared by every phase: it fires when no work item has completed
+/// for [`DEFAULT_TIMEOUT_SECS`], not when the run has taken that long.
+#[derive(Clone)]
 pub struct Deadline {
     /// `None` for the corpus build, which has no bound to expire.
-    end: Option<Instant>,
+    clock: Option<Arc<Clock>>,
     secs: u64,
+}
+
+/// The clock a [`Deadline`] watches: milliseconds since the deadline was taken,
+/// and the moment of the last completed work item.
+struct Clock {
+    start: Instant,
+    last: AtomicU64,
+}
+
+impl Clock {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            last: AtomicU64::new(0),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn beat(&self) {
+        self.last.store(self.elapsed_ms(), Ordering::Relaxed);
+    }
+
+    fn stalled(&self, secs: u64) -> bool {
+        self.elapsed_ms()
+            .saturating_sub(self.last.load(Ordering::Relaxed))
+            >= secs.saturating_mul(1_000)
+    }
 }
 
 impl Deadline {
     #[must_use]
     pub fn new(secs: u64) -> Self {
         Self {
-            end: Some(Instant::now() + Duration::from_secs(secs)),
+            clock: Some(Arc::new(Clock::new())),
             secs,
         }
     }
 
     /// A deadline that never expires: the corpus build is a deliberate operation
-    /// with no wall-clock bound — its safety guards are the memory ones. `secs`
-    /// reads as zero because there is no bound to name, and no stop can be
-    /// produced to print one.
+    /// with no stall bound — its safety guards are the memory ones. `secs` reads as
+    /// zero because there is no bound to name, and no stop can be produced to print
+    /// one.
     #[must_use]
     pub fn unbounded() -> Self {
-        Self { end: None, secs: 0 }
+        Self {
+            clock: None,
+            secs: 0,
+        }
     }
 
     #[must_use]
@@ -304,10 +334,24 @@ impl Deadline {
 
     #[must_use]
     pub fn expired(&self) -> bool {
-        self.end.is_some_and(|end| Instant::now() >= end)
+        self.clock
+            .as_ref()
+            .is_some_and(|clock| clock.stalled(self.secs))
     }
 
-    /// The error a caller at a work-item boundary returns when the stop expired.
+    /// Record that a work item completed, so the run keeps its bound. A caller
+    /// waiting on a child that carries its own guard beats here too: the parent is
+    /// not stalled while the child is alive.
+    pub fn beat(&self) {
+        if let Some(clock) = &self.clock {
+            clock.beat();
+        }
+    }
+
+    /// The error a caller at a work-item boundary returns when the run has stalled.
+    /// A boundary that passes also beats the clock, so the work item it completes
+    /// keeps the run alive: a caller that reads [`expired`](Self::expired) instead
+    /// never beats and so never keeps it.
     pub fn check(&self, phase: &'static str) -> Result<()> {
         if self.expired() {
             return Err(anyhow::Error::new(Abort::Timeout {
@@ -315,6 +359,7 @@ impl Deadline {
                 secs: self.secs,
             }));
         }
+        self.beat();
         Ok(())
     }
 }
@@ -734,7 +779,7 @@ impl RunLock {
     }
 }
 
-/// The guard thread every heavy entry point installs: it polls the wall clock
+/// The guard thread every heavy entry point installs: it polls the progress clock
 /// every second and both memory figures every five, so a stop fires even while
 /// the measuring thread is inside one blocked device call. `phase` is read fresh
 /// on every tick; `on_stop` runs in this thread with the reason and is expected
@@ -746,14 +791,14 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
-    /// `beat` prints the once-a-minute `still running` line. A child's output is
-    /// drained and reprinted by its parent, which carries the beat, so only one
-    /// process of a record run reports it.
+    /// `heartbeat` prints the once-a-minute `still running` line. A child's output
+    /// is drained and reprinted by its parent, which prints it, so only one process
+    /// of a record run reports it.
     pub(crate) fn install(
         label: &'static str,
         deadline: Deadline,
         ceiling: MemoryCeiling,
-        beat: bool,
+        heartbeat: bool,
         phase: impl Fn() -> &'static str + Send + 'static,
         mut on_stop: impl FnMut(Abort) + Send + 'static,
     ) -> Result<Self> {
@@ -766,7 +811,7 @@ impl Watch {
                 while !flag.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_secs(1));
                     tick += 1;
-                    if beat && tick.is_multiple_of(60) {
+                    if heartbeat && tick.is_multiple_of(60) {
                         eprintln!(
                             "[heartbeat] {label} still running — elapsed {}m{:02}s",
                             tick / 60,
@@ -842,6 +887,23 @@ mod tests {
             whole_number(Some(" 2048 ".into()), 1, name).expect("parsed"),
             2048
         );
+    }
+
+    /// A beat restarts the bound and the absence of one expires it — the property the
+    /// stop exists for, on a clock taken ten seconds ago so no sleep is needed.
+    #[test]
+    fn a_beat_keeps_the_deadline_alive_and_silence_expires_it() {
+        let deadline = Deadline {
+            clock: Some(Arc::new(Clock {
+                start: Instant::now() - Duration::from_secs(10),
+                last: AtomicU64::new(0),
+            })),
+            secs: 5,
+        };
+        assert!(deadline.expired(), "ten seconds without a work item");
+        deadline.beat();
+        assert!(!deadline.expired(), "the beat restarted the bound");
+        assert!(deadline.check("recall").is_ok(), "a boundary that beat");
     }
 
     /// A ceiling under the process's own resident set trips on the process arm

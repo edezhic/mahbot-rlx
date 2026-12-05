@@ -4,51 +4,51 @@
 |---|---|
 | corpus | 1956 clips |
 | negatives | 1161 clips · 1144 speech · 11 voices · 17 non-speech |
-| negative overall (pooled speech) | 26/1144 (2.3 %) |
-| non-speech | 0/17 (0.0 %) |
-| positives (pooled) | 48/550 (8.7 %) |
-| false accepts | 1 events · 1.2387/h over VAD-active speech (0.807 h) · 0.9378/h over wall-clock audio (1.066 h) · one event = 1.2387/h |
+| negative overall (pooled speech) | 41/1144 (3.6 %) |
+| non-speech | 0/17 (0.0 %) · 3 untested |
+| positives (pooled) | 55/550 (10.0 %) |
+| false accepts | 1 events · 1.2382/h over VAD-active speech (0.808 h) · 0.9378/h over wall-clock audio (1.066 h) · one event = 1.2382/h |
 | derived point | floor 0.7500 · fire factor 0.3520 · static bar 1.0560 · reset 0.3344 |
-| wall clock | 618.9 s |
-| peak resident | 315.8MiB |
+| wall clock | 989.7 s |
+| peak resident | 314.0MiB |
 | peak resident (GPU) | not measured |
 
 | voice | phonetic near-misses (56) | unrelated sentences (40) | wake phrase inside a sentence (8) | overall (104) |
 |---|---|---|---|---|
-| enrolled | 18/56 (32.1 %) | 4/40 (10.0 %) | 0/8 (0.0 %) | 22/104 (21.2 %) |
+| enrolled | 33/56 (58.9 %) | 6/40 (15.0 %) | 0/8 (0.0 %) | 39/104 (37.5 %) |
 | voice01 | 0/56 (0.0 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 0/104 (0.0 %) |
 | voice02 | 0/56 (0.0 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 0/104 (0.0 %) |
 | voice03 | 0/56 (0.0 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 0/104 (0.0 %) |
-| voice04 | 2/56 (3.6 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 2/104 (1.9 %) |
+| voice04 | 1/56 (1.8 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 1/104 (1.0 %) |
 | voice05 | 0/56 (0.0 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 0/104 (0.0 %) |
-| voice06 | 0/56 (0.0 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 0/104 (0.0 %) |
+| voice06 | 0/56 (0.0 %) | 0/40 (0.0 %) | 1/8 (12.5 %) | 1/104 (1.0 %) |
 | voice07 | 0/56 (0.0 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 0/104 (0.0 %) |
 | voice08 | 0/56 (0.0 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 0/104 (0.0 %) |
 | voice09 | 0/56 (0.0 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 0/104 (0.0 %) |
-| voice10 | 2/56 (3.6 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 2/104 (1.9 %) |
-| pooled over 11 voices · 104 clips each | 22/616 (3.6 %) | 4/440 (0.9 %) | 0/88 (0.0 %) | 26/1144 (2.3 %) |
+| voice10 | 0/56 (0.0 %) | 0/40 (0.0 %) | 0/8 (0.0 %) | 0/104 (0.0 %) |
+| pooled over 11 voices · 104 clips each | 34/616 (5.5 %) | 6/440 (1.4 %) | 1/88 (1.1 %) | 41/1144 (3.6 %) |
 
 | voice | detected | of | rate |
 |---|---|---|---|
-| enrolled | 39 | 50 | 78.0 % |
-| voice01 | 2 | 50 | 4.0 % |
+| enrolled | 47 | 50 | 94.0 % |
+| voice01 | 1 | 50 | 2.0 % |
 | voice02 | 0 | 50 | 0.0 % |
 | voice03 | 0 | 50 | 0.0 % |
-| voice04 | 1 | 50 | 2.0 % |
+| voice04 | 0 | 50 | 0.0 % |
 | voice05 | 0 | 50 | 0.0 % |
-| voice06 | 2 | 50 | 4.0 % |
+| voice06 | 3 | 50 | 6.0 % |
 | voice07 | 0 | 50 | 0.0 % |
 | voice08 | 0 | 50 | 0.0 % |
 | voice09 | 0 | 50 | 0.0 % |
 | voice10 | 4 | 50 | 8.0 % |
-| pooled over 11 voices · 50 clips each | 48 | 550 | 8.7 % |
+| pooled over 11 voices · 50 clips each | 55 | 550 | 10.0 % |
 
-_Measured 2026-12-04 11:51 UTC._
+_Measured 2026-12-05 17:12 UTC._
 - machine: arm64 · Apple M3 Pro
 - device: Apple M3 Pro (Metal)
 - profile: release
-- load: 8.23 · 8.93 · 8.95 (1m · 5m · 15m)
-- code: ca66bd56 tree-sha256 48459a5be7c20fc0 (SHA-256 of the tree's content, not a difference from the commit: every file git tracks or lists as untracked and not ignored is read (ignored build output is not; a tracked file deleted from the worktree is marked absent); in Rust sources comments are stripped (literals respected), `#[cfg(test)]` and `#[cfg(all(test, ...))]` items are cut, and whitespace outside literals is collapsed; `*.md`, `tests`, `tests.rs`, `crates/backends/rlx-mlx-sys` and writer temporaries are left out; an unreadable file leaves the digest unavailable)
+- load: 4.88 · 4.92 · 5.99 (1m · 5m · 15m)
+- code: bd2c9380 tree-sha256 3197b4953d13113a (SHA-256 of the tree's content, not a difference from the commit: every file git tracks or lists as untracked and not ignored is read (ignored build output is not; a tracked file deleted from the worktree is marked absent); in Rust sources comments are stripped (literals respected), `#[cfg(test)]` and `#[cfg(all(test, ...))]` items are cut, and whitespace outside literals is collapsed; `*.md`, `tests`, `tests.rs`, `crates/backends/rlx-mlx-sys` and writer temporaries are left out; an unreadable file leaves the digest unavailable)
 - command: cargo bench -p mahbot-inference --features bench --bench wake_word -- --report <file>
 - run: complete
 - memory: resident

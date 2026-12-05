@@ -40,28 +40,29 @@
 //!   so their decisions do not depend on a group boundary at all.
 //!
 //! One deviation remains on the grouped path and is bounded rather than hidden:
-//! by the time a group is resolved the detector has already run the hops of the
-//! audio that arrived while it was filling, so after a fire it has seen up to one
-//! group of audio the ungrouped loop would have held back during the cooldown, and
-//! the VAD-active clock counts those hops — 2.56 s for the sweep's sixteen, one
-//! stride for the product's two. The sweep's denominators and its rate carry that
-//! statement; the recall and false-reaction figures do not, since those phases are
-//! ungrouped.
+//! a group's decisions are applied when the group resolves, so after a fire the
+//! VAD clock counts up to one group of hops the ungrouped loop would have held back
+//! during the cooldown — 2.56 s for the sweep's sixteen, one stride for the product's
+//! two. The sweep's denominators and its rate carry that statement; the recall and
+//! false-reaction figures do not, since those phases are ungrouped.
 //!
 //! Two behaviours are specific to the bench:
 //!
 //! * the **cooldown is an audio clock** — a wall clock at the bench's
 //!   faster-than-realtime feed would suppress far more audio than the 3 s it
-//!   represents; here 3 s of fed audio re-arms the stream;
+//!   represents; here [`COOLDOWN_SAMPLES`] of fed audio re-arms the stream;
 //! * a **fire is attributed by position, not by the caller's clock**: the stream
 //!   accumulates the positions where the fires it accepts were scored, and the caller
 //!   takes the fires that landed inside its own unit of audio
 //!   ([`take_fires`](DetectionStream::take_fires)).
 //!
-//! The detector instance, the adaptive state and the cooldown clock survive
-//! every reset; only the per-segment state is cleared. [`feed`](DetectionStream::feed)
-//! checks the run's wall-clock stop on every chunk, so the long detection phases
-//! stop where the time is spent.
+//! Within a stream, the detector instance, the adaptive state and the cooldown clock
+//! survive every reset; only the per-segment state is cleared. The clip sets start each
+//! clip from the initial state instead ([`begin_clip`](DetectionStream::begin_clip)), so
+//! no clip inherits what the one before it decided; the real-audio sweep is one
+//! continuous stream and never resets.
+//! [`feed`](DetectionStream::feed) checks the run's stall stop on every chunk, so a
+//! stalled device call stops the long detection phases where the time is spent.
 
 use anyhow::Result;
 
@@ -76,18 +77,38 @@ use crate::guard::Deadline;
 pub(crate) use crate::vad::{FRAME_LENGTH, HOP_LENGTH, is_speech, vad_gate};
 /// Consecutive VAD-negative hops that end a speech segment.
 pub(crate) const SEGMENT_TIMEOUT_HOPS: usize = 19;
-/// Re-arm delay after an accepted fire, in samples at the listening rate: 3 s
-/// of fed audio, not wall-clock time.
+/// Re-arm delay after an accepted fire, in samples at the listening rate: 3 s of
+/// fed audio, not wall-clock time.
 pub(crate) const COOLDOWN_SAMPLES: u64 = 3 * listen::SAMPLE_RATE as u64;
 /// Raw-ring cap: the window plus enough slack to cover a scoring stride — a
 /// score reads a whole window plus one stride of hops out of the ring, so the
 /// cap has to hold both or a score sees samples the next feed overwrote.
 const AUDIO_BUFFER_MAX: usize = listen::WINDOW_SAMPLES + 8 * SCORE_STRIDE_SAMPLES;
 
-/// One continuous-listening stream.
-pub(crate) struct DetectionStream {
-    enrollment: Enrollment,
-    geometry: DetectionGeometry,
+/// One clip's best figures, drained by [`DetectionStream::take_turn`]: what a
+/// missed positive reached against the bar it had to clear. Only the clip sets
+/// read it; a continuous stream ignores it, and it feeds no decision.
+#[derive(Default)]
+pub(crate) struct Turn {
+    /// Windows applied to the rolling rule for this clip.
+    pub applied: usize,
+    /// Windows the anti-prototype veto zeroed.
+    pub vetoed: usize,
+    /// The best rolling sum.
+    pub best_rolling_sum: f32,
+    /// The bar in force at the window that produced the best rolling sum.
+    pub bar: f32,
+    /// The window that reached the best rolling sum: its cosine against the
+    /// prototype and the nearest anti-prototype's cosine. Taken together, so the
+    /// figures describe one window, not separate maxima.
+    pub best_cosine: f32,
+    pub best_negative_cosine: f32,
+}
+
+/// The state one clip is decided in: what [`DetectionStream::begin_clip`] restores,
+/// in one place, so a fresh stream and a reset stream start alike and a field added
+/// here is restored by both.
+struct ClipState {
     detector: earshot::Detector,
     audio_buffer: Vec<f32>,
     vad_cursor: usize,
@@ -97,22 +118,60 @@ pub(crate) struct DetectionStream {
     segment_silence_hops: usize,
     segment_score_steps: usize,
     last_score_sample_count: usize,
-    samples_fed: u64,
+    /// Samples of audio left before the gate and the scoring resume after a fire:
+    /// the fired utterance is not scored again.
     cooldown_left: u64,
     vad_speech_hops: u64,
-    /// Where the fires this stream accepted were scored, in samples fed: the
-    /// stream owns them so a stop in the middle of a slice still reports what it
-    /// fired on, and so a paired stream's decision can be compared with an
-    /// ungrouped one's at the position it was made.
+    /// Where the fires this clip accepted were scored, in samples fed: the stream
+    /// owns them so a stop in the middle of a slice still reports what it fired on,
+    /// and so a paired stream's decision can be compared with an ungrouped one's at
+    /// the position it was made.
     fires: Vec<u64>,
-    /// Windows waiting for the group's encoder pass, with the stream position
-    /// each was scored at.
+    /// Windows waiting for the group's encoder pass, with the stream position each
+    /// was scored at.
     pending: Vec<Vec<f32>>,
     pending_at: Vec<u64>,
+    /// The current clip's best figures, drained by
+    /// [`take_turn`](DetectionStream::take_turn).
+    turn: Turn,
+}
+
+impl ClipState {
+    /// The state a clip starts in: a fresh detector, an empty ring and the adaptive
+    /// threshold warmed for this enrolment.
+    fn warmed(thresholds: &wake::Thresholds, static_threshold: f32) -> Self {
+        Self {
+            detector: earshot::Detector::default(),
+            audio_buffer: Vec::new(),
+            vad_cursor: 0,
+            speech_window: Vec::new(),
+            score_window: Vec::new(),
+            adaptive: AdaptiveThreshold::warmed(thresholds, static_threshold),
+            segment_silence_hops: 0,
+            segment_score_steps: 0,
+            last_score_sample_count: 0,
+            cooldown_left: 0,
+            vad_speech_hops: 0,
+            fires: Vec::new(),
+            pending: Vec::new(),
+            pending_at: Vec::new(),
+            turn: Turn::default(),
+        }
+    }
+}
+
+/// One continuous-listening stream.
+pub(crate) struct DetectionStream {
+    enrollment: Enrollment,
+    geometry: DetectionGeometry,
+    /// The decision's state, per clip.
+    clip: ClipState,
     /// Windows per resolve: [`listen::PAIR`] for the product's two-window pass,
     /// [`listen::GROUP`] where the offline sweep's grouping pays, one where the
     /// set is small enough that the ungrouped order is worth more than the pass.
     group: usize,
+    /// Samples this stream has consumed, gap included. Cumulative.
+    samples_fed: u64,
     /// Every hop the detector decided on, speech or not: what an idle stream spends and
     /// what the background row's witness states. Cumulative for the stream's life.
     hops: u64,
@@ -150,31 +209,28 @@ impl DetectionStream {
 
     fn with_group(enrollment: Enrollment, group: usize) -> Self {
         let geometry = enrollment.geometry();
-        let adaptive = AdaptiveThreshold::warmed(&enrollment.thresholds, geometry.static_threshold);
         Self {
+            clip: ClipState::warmed(&enrollment.thresholds, geometry.static_threshold),
             enrollment,
             geometry,
-            detector: earshot::Detector::default(),
-            audio_buffer: Vec::new(),
-            vad_cursor: 0,
-            speech_window: Vec::new(),
-            score_window: Vec::new(),
-            adaptive,
-            segment_silence_hops: 0,
-            segment_score_steps: 0,
-            last_score_sample_count: 0,
-            samples_fed: 0,
-            cooldown_left: 0,
-            vad_speech_hops: 0,
-            fires: Vec::new(),
-            pending: Vec::new(),
-            pending_at: Vec::new(),
             group: group.max(1),
+            samples_fed: 0,
             hops: 0,
             windows: 0,
             passes: 0,
             scores: crate::reference::SCORE_DIGEST_SEED,
         }
+    }
+
+    /// Start a clip from the ear's initial state. The clip sets measure the decision
+    /// core one clip at a time, so nothing a previous clip decided — its detector
+    /// state, rolling window, adaptive score, cooldown, segment state, stride
+    /// residue, fires or turn — is carried into this one: a clip is heard the same
+    /// whether or not the clip before it fired. Continuous-stream behaviour,
+    /// cooldown included, is what the real-audio sweep measures, and that sweep
+    /// never calls this.
+    pub(crate) fn begin_clip(&mut self) {
+        self.clip = ClipState::warmed(&self.enrollment.thresholds, self.geometry.static_threshold);
     }
 
     /// Windows per resolve — `1` for the ungrouped streams the clip sets are
@@ -188,8 +244,8 @@ impl DetectionStream {
     /// group's resolve without a VAD decision to lean on.
     #[cfg(test)]
     pub(crate) fn queue_window(&mut self, window: Vec<f32>) {
-        self.pending.push(window);
-        self.pending_at.push(self.samples_fed);
+        self.clip.pending.push(window);
+        self.clip.pending_at.push(self.samples_fed);
     }
 
     /// Samples this stream has consumed, gap included. Read around a feed call to
@@ -201,7 +257,7 @@ impl DetectionStream {
     /// VAD-positive hops since the last read, for the VAD-active denominator. Drains,
     /// unlike the cumulative counters above.
     pub(crate) fn take_vad_hops(&mut self) -> u64 {
-        core::mem::take(&mut self.vad_speech_hops)
+        core::mem::take(&mut self.clip.vad_speech_hops)
     }
 
     /// Every hop the detector decided on, speech or not: what an idle stream spends
@@ -230,8 +286,8 @@ impl DetectionStream {
     /// Fires accepted since the last read. Drains, like
     /// [`take_vad_hops`](Self::take_vad_hops).
     pub(crate) fn take_fires(&mut self) -> usize {
-        let fires = self.fires.len();
-        self.fires.clear();
+        let fires = self.clip.fires.len();
+        self.clip.fires.clear();
         fires
     }
 
@@ -239,17 +295,22 @@ impl DetectionStream {
     /// an ungrouped one's decisions.
     #[cfg(test)]
     pub(crate) fn take_fire_positions(&mut self) -> Vec<u64> {
-        core::mem::take(&mut self.fires)
+        core::mem::take(&mut self.clip.fires)
+    }
+
+    /// The current clip's best figures, drained and reset.
+    pub(crate) fn take_turn(&mut self) -> Turn {
+        std::mem::take(&mut self.clip.turn)
     }
 
     /// Whether the current speech segment is still open — fewer than
     /// [`SEGMENT_TIMEOUT_HOPS`] consecutive VAD-negative hops since the last
     /// speech. Once it closes, no further fire is possible until new speech.
     pub(crate) fn segment_open(&self) -> bool {
-        self.segment_silence_hops < SEGMENT_TIMEOUT_HOPS
+        self.clip.segment_silence_hops < SEGMENT_TIMEOUT_HOPS
     }
 
-    /// Feed one slice. The run's wall-clock stop is checked on every 512-sample
+    /// Feed one slice. The run's stall stop is checked on every 512-sample
     /// chunk, so a stop cannot be delayed by the whole slice; the fires it
     /// accepted are read with [`take_fires`](Self::take_fires), so a stop in the
     /// middle of a slice still leaves the fires that slice produced. A window
@@ -259,14 +320,15 @@ impl DetectionStream {
         &mut self,
         samples: &[f32],
         embed: &mut E,
-        deadline: Deadline,
+        deadline: &Deadline,
         phase: &'static str,
     ) -> Result<()> {
         for chunk in samples.chunks(FRAME_LENGTH) {
             deadline.check(phase)?;
             self.samples_fed += chunk.len() as u64;
-            if self.cooldown_left > 0 {
-                self.cooldown_left = self.cooldown_left.saturating_sub(chunk.len() as u64);
+            if self.clip.cooldown_left > 0 {
+                self.clip.cooldown_left =
+                    self.clip.cooldown_left.saturating_sub(chunk.len() as u64);
                 self.push(chunk);
                 continue;
             }
@@ -275,12 +337,14 @@ impl DetectionStream {
             // A segment close clears the rolling scores and the adaptive state;
             // windows already queued were scored before it in the ungrouped loop,
             // so they are applied here first and never see the reset.
-            if self.segment_silence_hops >= SEGMENT_TIMEOUT_HOPS && !self.pending.is_empty() {
+            if self.clip.segment_silence_hops >= SEGMENT_TIMEOUT_HOPS
+                && !self.clip.pending.is_empty()
+            {
                 self.resolve(embed)?;
             }
             self.close_segment_if_silent();
             self.score(speech_seen)?;
-            if self.pending.len() >= self.group {
+            if self.clip.pending.len() >= self.group {
                 self.resolve(embed)?;
             }
         }
@@ -294,7 +358,7 @@ impl DetectionStream {
     pub(crate) fn flush<E: Embedder>(
         &mut self,
         embed: &mut E,
-        deadline: Deadline,
+        deadline: &Deadline,
         phase: &'static str,
     ) -> Result<()> {
         deadline.check(phase)?;
@@ -302,31 +366,32 @@ impl DetectionStream {
     }
 
     fn push(&mut self, chunk: &[f32]) {
-        let excess = push_capped(&mut self.audio_buffer, chunk, AUDIO_BUFFER_MAX);
-        self.vad_cursor = self.vad_cursor.saturating_sub(excess);
+        let excess = push_capped(&mut self.clip.audio_buffer, chunk, AUDIO_BUFFER_MAX);
+        self.clip.vad_cursor = self.clip.vad_cursor.saturating_sub(excess);
     }
 
     /// Walk the VAD hops over the unconsumed ring. Returns whether any hop in
     /// this chunk was speech.
     fn run_hops(&mut self) -> bool {
         let mut speech_seen = false;
-        let mut hop_count = self.segment_silence_hops;
-        while self.vad_cursor + FRAME_LENGTH <= self.audio_buffer.len() {
-            let frame = &self.audio_buffer[self.vad_cursor..self.vad_cursor + FRAME_LENGTH];
+        let mut hop_count = self.clip.segment_silence_hops;
+        while self.clip.vad_cursor + FRAME_LENGTH <= self.clip.audio_buffer.len() {
+            let frame =
+                &self.clip.audio_buffer[self.clip.vad_cursor..self.clip.vad_cursor + FRAME_LENGTH];
             let hop = &frame[..HOP_LENGTH];
-            if is_speech(&mut self.detector, hop) {
+            if is_speech(&mut self.clip.detector, hop) {
                 speech_seen = true;
                 hop_count = 0;
-                self.vad_speech_hops += 1;
-                push_capped(&mut self.speech_window, hop, listen::WINDOW_SAMPLES);
+                self.clip.vad_speech_hops += 1;
+                push_capped(&mut self.clip.speech_window, hop, listen::WINDOW_SAMPLES);
             } else {
                 hop_count += 1;
             }
-            self.vad_cursor += HOP_LENGTH;
-            self.last_score_sample_count += HOP_LENGTH;
+            self.clip.vad_cursor += HOP_LENGTH;
+            self.clip.last_score_sample_count += HOP_LENGTH;
             self.hops += 1;
         }
-        self.segment_silence_hops = hop_count;
+        self.clip.segment_silence_hops = hop_count;
         speech_seen
     }
 
@@ -334,50 +399,49 @@ impl DetectionStream {
     /// hops: its rolling scores, adaptive state and segment clock are cleared
     /// so nothing accumulates across utterances.
     fn close_segment_if_silent(&mut self) {
-        if self.segment_silence_hops < SEGMENT_TIMEOUT_HOPS {
+        if self.clip.segment_silence_hops < SEGMENT_TIMEOUT_HOPS {
             return;
         }
-        self.score_window.clear();
-        self.adaptive.reset();
-        self.segment_silence_hops = 0;
-        self.segment_score_steps = 0;
-        self.audio_buffer.clear();
-        self.speech_window.clear();
-        self.vad_cursor = 0;
-        self.last_score_sample_count = 0;
+        self.clip.score_window.clear();
+        self.clip.adaptive.reset();
+        self.clip.segment_silence_hops = 0;
+        self.clip.segment_score_steps = 0;
+        self.clip.audio_buffer.clear();
+        self.clip.speech_window.clear();
+        self.clip.vad_cursor = 0;
+        self.clip.last_score_sample_count = 0;
     }
 
     /// One scoring step when the stride has elapsed and there is something to
     /// score: the window joins the group waiting for the next encoder pass.
     fn score(&mut self, speech_seen: bool) -> Result<()> {
-        if self.last_score_sample_count < SCORE_STRIDE_SAMPLES {
+        if self.clip.last_score_sample_count < SCORE_STRIDE_SAMPLES {
             return Ok(());
         }
-        if !speech_seen && self.score_window.is_empty() {
+        if !speech_seen && self.clip.score_window.is_empty() {
             return Ok(());
         }
-        self.last_score_sample_count = 0;
+        self.clip.last_score_sample_count = 0;
 
-        let start = self
-            .speech_window
-            .len()
-            .saturating_sub(listen::WINDOW_SAMPLES);
-        if start == self.speech_window.len() {
+        let speech = &self.clip.speech_window;
+        let start = speech.len().saturating_sub(listen::WINDOW_SAMPLES);
+        if start == speech.len() {
             return Ok(());
         }
-        self.pending.push(self.speech_window[start..].to_vec());
-        self.pending_at.push(self.samples_fed);
+        let window = speech[start..].to_vec();
+        self.clip.pending.push(window);
+        self.clip.pending_at.push(self.samples_fed);
         Ok(())
     }
 
     /// Embed the windows waiting for a full group, or for a flush, and apply their
     /// decisions in arrival order.
     fn resolve<E: Embedder>(&mut self, embed: &mut E) -> Result<()> {
-        if self.pending.is_empty() {
+        if self.clip.pending.is_empty() {
             return Ok(());
         }
-        let windows = std::mem::take(&mut self.pending);
-        let at = std::mem::take(&mut self.pending_at);
+        let windows = std::mem::take(&mut self.clip.pending);
+        let at = std::mem::take(&mut self.clip.pending_at);
         let embeddings = embed.embed_group(&windows)?;
         self.windows += windows.len();
         self.passes += 1;
@@ -393,27 +457,42 @@ impl DetectionStream {
     fn apply(&mut self, embeddings: &[Vec<f32>], at: &[u64]) -> Option<u64> {
         let thresholds = self.enrollment.thresholds;
         for (embedding, &fired_at) in embeddings.iter().zip(at) {
-            let total = self.enrollment.soft_score(embedding);
+            let scored = self.enrollment.score(embedding);
+            let total = scored.soft;
+            self.clip.turn.applied += 1;
+            if scored.vetoed {
+                self.clip.turn.vetoed += 1;
+            }
             self.scores = crate::reference::score_digest(self.scores, total);
             let adaptive_value = if total < self.geometry.reset {
-                self.adaptive
+                self.clip
+                    .adaptive
                     .feed(total, &thresholds, self.geometry.static_threshold)
             } else {
-                self.adaptive
+                self.clip
+                    .adaptive
                     .peek(&thresholds, self.geometry.static_threshold)
             };
             let threshold = adaptive_value.unwrap_or(self.geometry.static_threshold);
-            let (fired, _) =
-                wake::process_score(total, &mut self.score_window, self.geometry, threshold);
+            let (fired, rolling_sum) =
+                wake::process_score(total, &mut self.clip.score_window, self.geometry, threshold);
+            // The first window always records the bar in force, so a clip whose
+            // windows all score zero still names the adaptive threshold it faced.
+            if self.clip.turn.applied == 1 || rolling_sum > self.clip.turn.best_rolling_sum {
+                self.clip.turn.best_rolling_sum = rolling_sum;
+                self.clip.turn.bar = threshold;
+                self.clip.turn.best_cosine = scored.positive_cosine;
+                self.clip.turn.best_negative_cosine = scored.negative_cosine;
+            }
 
-            self.segment_score_steps += 1;
-            if !fired || self.segment_score_steps > wake::WAKE_WORD_MAX_SEGMENT_STEPS {
+            self.clip.segment_score_steps += 1;
+            if !fired || self.clip.segment_score_steps > wake::WAKE_WORD_MAX_SEGMENT_STEPS {
                 continue;
             }
 
             let since = self.samples_fed.saturating_sub(fired_at);
-            self.cooldown_left = COOLDOWN_SAMPLES.saturating_sub(since);
-            self.fires.push(fired_at);
+            self.clip.cooldown_left = COOLDOWN_SAMPLES.saturating_sub(since);
+            self.clip.fires.push(fired_at);
             self.soft_reset();
             return Some(fired_at);
         }
@@ -423,13 +502,13 @@ impl DetectionStream {
     /// The post-fire reset: the ring, the speech window and the rolling scores
     /// go; the detector, the adaptive state and the cooldown clock stay.
     fn soft_reset(&mut self) {
-        self.audio_buffer.clear();
-        self.vad_cursor = 0;
-        self.speech_window.clear();
-        self.score_window.clear();
-        self.segment_silence_hops = 0;
-        self.segment_score_steps = 0;
-        self.last_score_sample_count = 0;
+        self.clip.audio_buffer.clear();
+        self.clip.vad_cursor = 0;
+        self.clip.speech_window.clear();
+        self.clip.score_window.clear();
+        self.clip.segment_silence_hops = 0;
+        self.clip.segment_score_steps = 0;
+        self.clip.last_score_sample_count = 0;
     }
 }
 
@@ -445,6 +524,7 @@ fn push_capped(buf: &mut Vec<f32>, samples: &[f32], cap: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bench::speech;
 
     #[test]
     fn the_ring_keeps_its_tail_and_reports_the_shift() {
@@ -497,8 +577,7 @@ mod tests {
 
     /// A group's decisions are applied in the order its windows arrived: the
     /// fire happens at the window whose score crosses the threshold, not at the
-    /// end of the group, and the windows after it are dropped with the cooldown
-    /// measured from the fire's own position.
+    /// end of the group, and the windows after it are dropped.
     #[test]
     fn a_group_fires_at_its_own_window_and_drops_the_rest() {
         let mut stream = stream();
@@ -511,14 +590,24 @@ mod tests {
             Some(200),
             "one fire, at its own window"
         );
-        // The second window's rolling sum is the first two scores, the fire's
-        // position is 200 and 300 samples of the slice arrived after it: the
-        // cooldown is that much of its 3 s already spent.
-        assert_eq!(stream.cooldown_left, COOLDOWN_SAMPLES - 300);
+        // The cooldown starts at the fire's own position.
+        assert_eq!(stream.clip.cooldown_left, COOLDOWN_SAMPLES - 300);
         // The post-fire reset ran, so nothing accumulated from the two windows
         // the group dropped.
-        assert!(stream.score_window.is_empty());
-        assert_eq!(stream.segment_score_steps, 0);
+        assert!(stream.clip.score_window.is_empty());
+        assert_eq!(stream.clip.segment_score_steps, 0);
+    }
+
+    /// A window between this enrolment's reset line and its fire factor: it stays
+    /// in the rolling window, but a few of them still miss the bar.
+    fn below_the_bar(stream: &DetectionStream) -> Vec<f32> {
+        let thresholds = stream.enrollment.thresholds;
+        let calibration = &stream.enrollment.calibration;
+        let floor = calibration.soft_floor(&thresholds);
+        let fire = calibration.fire_soft(&thresholds);
+        let soft = 0.5 * (thresholds.reset_ratio * fire + fire);
+        let cosine = floor + (1.0 - floor) * soft;
+        vec![cosine, (1.0 - cosine * cosine).sqrt()]
     }
 
     /// Windows below the threshold are all scored, in order, and the rolling
@@ -527,21 +616,106 @@ mod tests {
     fn a_group_below_the_threshold_scores_every_window() {
         let mut stream = stream();
         stream.samples_fed = 500;
-        // A window between this enrolment's reset line and its fire factor: it
-        // stays in the rolling window, and three of them still miss the bar.
-        let thresholds = stream.enrollment.thresholds;
-        let calibration = &stream.enrollment.calibration;
-        let floor = calibration.soft_floor(&thresholds);
-        let fire = calibration.fire_soft(&thresholds);
-        let soft = 0.5 * (thresholds.reset_ratio * fire + fire);
-        let cosine = floor + (1.0 - floor) * soft;
-        let embedding = vec![cosine, (1.0 - cosine * cosine).sqrt()];
+        let embedding = below_the_bar(&stream);
         let embeddings = vec![embedding; 4];
 
         assert_eq!(stream.apply(&embeddings, &[100, 200, 300, 400]), None);
-        assert_eq!(stream.segment_score_steps, 4);
-        assert_eq!(stream.score_window.len(), crate::wake::ROLLING_WINDOW_N);
-        assert_eq!(stream.cooldown_left, 0);
+        assert_eq!(stream.clip.segment_score_steps, 4);
+        assert_eq!(
+            stream.clip.score_window.len(),
+            crate::wake::ROLLING_WINDOW_N
+        );
+        assert_eq!(stream.clip.cooldown_left, 0);
+    }
+
+    /// Draining a turn hands it to the clip and leaves the next clip a fresh one.
+    #[test]
+    fn a_turn_is_drained_and_the_next_starts_fresh() {
+        let mut stream = stream();
+        stream.samples_fed = 500;
+        let window = below_the_bar(&stream);
+
+        assert_eq!(stream.apply(&[window.clone(), window], &[100, 200]), None);
+        let turn = stream.take_turn();
+        assert_eq!(turn.applied, 2);
+        assert!(turn.best_rolling_sum > 0.0);
+
+        assert_eq!(stream.take_turn().applied, 0);
+    }
+
+    /// A clip starts where a fresh stream starts: after a clip that fired, the next
+    /// clip is heard exactly as a new stream hears it — nothing the fire left behind
+    /// reaches it.
+    #[test]
+    fn begin_clip_leaves_a_stream_where_a_fresh_one_starts() {
+        let mut used = stream();
+        used.samples_fed = 500;
+        let firing = vec![vec![1.0f32, 0.0]; 4];
+        assert_eq!(
+            used.apply(&firing, &[100, 200, 300, 400]),
+            Some(200),
+            "the first clip fired"
+        );
+        used.begin_clip();
+
+        let mut fresh = stream();
+        let window = below_the_bar(&used);
+        for heard in [&mut used, &mut fresh] {
+            heard.samples_fed = 500;
+            assert_eq!(
+                heard.apply(&[window.clone(), window.clone()], &[100, 200]),
+                None
+            );
+            let turn = heard.take_turn();
+            assert_eq!((turn.applied, turn.vetoed), (2, 0));
+            assert_eq!(heard.take_fires(), 0);
+            assert_eq!(heard.clip.cooldown_left, 0);
+        }
+    }
+
+    /// A stream whose enrolment has one anti-prototype orthogonal to the prototype.
+    fn vetoed_stream() -> DetectionStream {
+        use crate::wake::{Calibration, Enrollment};
+        let enrollment = Enrollment::build(
+            "wake".into(),
+            &vec![vec![1.0f32, 0.0]; crate::wake::MIN_ENROLLMENT_UTTERANCES],
+            Calibration::default(),
+            &[vec![0.0f32, 1.0]],
+        )
+        .expect("an enrolment with one anti-prototype");
+        let mut stream = DetectionStream::warm(enrollment);
+        stream.samples_fed = 500;
+        stream
+    }
+
+    /// A window the anti-prototype veto zeroed is counted, so a miss can say how
+    /// many windows the veto took; the figures kept are those of the window at the
+    /// best sum, not a separate maximum per figure.
+    #[test]
+    fn a_turn_counts_the_windows_the_veto_zeroed() {
+        let mut stream = vetoed_stream();
+
+        stream.apply(&[vec![0.0, 1.0], vec![1.0, 0.0]], &[100, 200]);
+        let turn = stream.take_turn();
+        assert_eq!(turn.applied, 2);
+        assert_eq!(turn.vetoed, 1);
+        assert!((turn.best_cosine - 1.0).abs() < 1e-6);
+    }
+
+    /// The cosine and the nearest anti-prototype describe the one window that
+    /// reached the best rolling sum, not independent maxima: here the first window
+    /// sits further toward the anti-prototype, but the second produces the best sum
+    /// and so is the window the turn reports.
+    #[test]
+    fn the_turn_records_the_window_at_the_best_sum() {
+        let mut stream = vetoed_stream();
+
+        let first = vec![0.90, 0.435];
+        let second = vec![0.99, 0.141];
+        stream.apply(&[first, second], &[100, 200]);
+        let turn = stream.take_turn();
+        assert!((turn.best_cosine - 0.99).abs() < 1e-3);
+        assert!((turn.best_negative_cosine - 0.141).abs() < 1e-3);
     }
 
     /// An embedder that answers every window with the enrolment's prototype, so
@@ -565,16 +739,19 @@ mod tests {
     fn a_segment_close_never_overtakes_a_queued_window() {
         let mut stream = stream();
         // One window queued, and the silence timeout one hop from closing.
-        stream.pending.push(vec![0.0f32; listen::WINDOW_SAMPLES]);
-        stream.pending_at.push(0);
-        stream.segment_silence_hops = SEGMENT_TIMEOUT_HOPS - 1;
+        stream
+            .clip
+            .pending
+            .push(vec![0.0f32; listen::WINDOW_SAMPLES]);
+        stream.clip.pending_at.push(0);
+        stream.clip.segment_silence_hops = SEGMENT_TIMEOUT_HOPS - 1;
         let mut embed = Prototype { calls: Vec::new() };
 
         stream
             .feed(
                 &vec![0.0f32; FRAME_LENGTH],
                 &mut embed,
-                Deadline::new(60),
+                &Deadline::new(60),
                 "test",
             )
             .expect("a silent frame");
@@ -582,9 +759,9 @@ mod tests {
         assert_eq!(embed.calls, vec![1], "the queued window was embedded once");
         // The close ran last: if it had run first, the window's score would still
         // be in the rolling window afterwards.
-        assert_eq!(stream.segment_silence_hops, 0, "the segment closed");
+        assert_eq!(stream.clip.segment_silence_hops, 0, "the segment closed");
         assert!(
-            stream.score_window.is_empty(),
+            stream.clip.score_window.is_empty(),
             "the queued window was scored before the reset, not into it"
         );
     }
@@ -606,19 +783,8 @@ mod tests {
 
         assert_eq!(ungrouped.apply(&embeddings, &at), Some(200));
         assert_eq!(grouped.apply(&embeddings, &at), Some(200));
-        assert_eq!(grouped.cooldown_left, ungrouped.cooldown_left);
-        assert!(grouped.score_window.is_empty() && ungrouped.score_window.is_empty());
-    }
-
-    /// A voiced signal whose VAD is speech throughout: the streams below differ
-    /// only in when they score a window, so the audio must not differ at all.
-    fn speech(seconds: usize) -> Vec<f32> {
-        (0..seconds * listen::SAMPLE_RATE as usize)
-            .map(|n| {
-                let t = n as f32 / listen::SAMPLE_RATE as f32;
-                (2.0 * std::f32::consts::PI * 220.0 * t).sin() * 0.6
-            })
-            .collect()
+        assert_eq!(grouped.clip.cooldown_left, ungrouped.clip.cooldown_left);
+        assert!(grouped.clip.score_window.is_empty() && ungrouped.clip.score_window.is_empty());
     }
 
     /// Feed `audio` in the live microphone's own chunks and report where the
@@ -631,10 +797,10 @@ mod tests {
         let deadline = Deadline::new(600);
         for chunk in audio.chunks(FRAME_LENGTH) {
             stream
-                .feed(chunk, embed, deadline, "test")
+                .feed(chunk, embed, &deadline, "test")
                 .expect("a chunk");
         }
-        stream.flush(embed, deadline, "test").expect("a flush");
+        stream.flush(embed, &deadline, "test").expect("a flush");
         let fires = stream.take_fire_positions();
         let hops = stream.take_vad_hops();
         (fires, hops)
@@ -652,7 +818,7 @@ mod tests {
     /// up to one frame on its own, with or without a flush.
     #[test]
     fn a_flushed_boundary_decides_where_one_continuous_feed_does() {
-        let audio = speech(6);
+        let audio = speech(6.0);
         let cuts = [32 * FRAME_LENGTH, 64 * FRAME_LENGTH];
         // `boundaries` are the sample counts at which the caller stops and flushes; the
         // last segment always ends the audio.
@@ -664,10 +830,12 @@ mod tests {
             for end in boundaries.iter().copied().chain([audio.len()]) {
                 for chunk in audio[start..end].chunks(FRAME_LENGTH) {
                     stream
-                        .feed(chunk, &mut embed, deadline, "test")
+                        .feed(chunk, &mut embed, &deadline, "test")
                         .expect("a chunk");
                 }
-                stream.flush(&mut embed, deadline, "test").expect("a flush");
+                stream
+                    .flush(&mut embed, &deadline, "test")
+                    .expect("a flush");
                 start = end;
             }
             (stream.take_fire_positions(), stream.take_vad_hops())
@@ -701,7 +869,7 @@ mod tests {
     /// stride per fire — and neither is a decision.
     #[test]
     fn a_paired_stream_decides_where_an_ungrouped_one_does() {
-        let audio = speech(6);
+        let audio = speech(6.0);
         let mut ungrouped = DetectionStream::warm(enrolment());
         let mut paired = DetectionStream::paired(enrolment());
         let mut embed = Prototype { calls: Vec::new() };
@@ -776,8 +944,9 @@ mod tests {
         .expect("five utterances are an enrolment");
 
         // The first thirty seconds four times over, a second of digital silence
-        // between passes: the 3 s audio-clock cooldown has to run out for the
-        // fixture to fire again.
+        // between passes: the silence closes the segment, so each pass is scored as
+        // its own utterance (the gap is shorter than the fire cooldown, so a pass
+        // after a fire is not heard from its first hop).
         let pass = crate::host::wav_mono_16k(&path, 0, listen::PASS_SAMPLES)
             .expect("the pinned corpus recording");
         let mut audio = Vec::new();
@@ -826,22 +995,27 @@ mod tests {
     /// scores it.
     #[test]
     fn a_paired_stream_holds_one_window_for_its_neighbour() {
-        let audio = speech(3);
+        let audio = speech(3.0);
         let mut stream = DetectionStream::paired(enrolment());
         let mut embed = Prototype { calls: Vec::new() };
         let deadline = Deadline::new(600);
         for chunk in audio.chunks(FRAME_LENGTH) {
             stream
-                .feed(chunk, &mut embed, deadline, "test")
+                .feed(chunk, &mut embed, &deadline, "test")
                 .expect("a chunk");
             assert!(
-                stream.pending.len() < listen::PAIR,
+                stream.clip.pending.len() < listen::PAIR,
                 "a full pair is scored where it fills, so one window is the most that waits"
             );
         }
-        let waiting = stream.pending.len();
-        stream.flush(&mut embed, deadline, "test").expect("a flush");
-        assert!(stream.pending.is_empty(), "the flush scored what waited");
+        let waiting = stream.clip.pending.len();
+        stream
+            .flush(&mut embed, &deadline, "test")
+            .expect("a flush");
+        assert!(
+            stream.clip.pending.is_empty(),
+            "the flush scored what waited"
+        );
         assert!(
             waiting <= 1,
             "the pair holds one window, never a group's worth: {waiting}"

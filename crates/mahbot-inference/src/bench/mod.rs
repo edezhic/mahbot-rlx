@@ -26,11 +26,15 @@
 //! # Voices and streams
 //!
 //! Every speech measurement runs in **one stream per voice**, never one shared
-//! stream: the detector's audio-clock cooldown then stays inside the stream that
-//! caused it, so every voice's rows are measured under identical scoring
-//! conditions, and the enrolled voice's own negatives run in a stream of their
-//! own rather than sharing the non-speech clips. The prototype, the calibration
-//! pool and the anti-prototypes stay built from the enrolled voice alone.
+//! stream, so the enrolled voice's own negatives run in a stream of their own
+//! rather than sharing the non-speech clips. Each clip of the recall,
+//! false-reaction and non-speech sets starts from the ear's initial state
+//! (`DetectionStream::begin_clip`): those sets measure the decision core one clip
+//! at a time, so a clip is heard identically whether or not the clip before it
+//! fired, and the inter-clip gap is not a variable in their result. The real-audio
+//! sweep is the one continuous stream, and it never resets. The prototype, the
+//! calibration pool and the anti-prototypes stay built from the enrolled voice
+//! alone.
 //!
 //! The enrolled voice's row is measured at thresholds fitted on that same voice;
 //! the ten clone rows are measured at thresholds fitted on the enrolled voice.
@@ -58,16 +62,16 @@
 //!
 //! A run holds an exclusive lock (`--lock` / `MAHBOT_LOCK`, defaulting to the one
 //! shared path every heavy run of this crate takes) so a second launch refuses
-//! instead of competing for the same device. A measurement carries a wall-clock
-//! stop (3 600 s by default) and a memory guard covering the process's resident
-//! set, swap growth since the run started and the system's free-memory
-//! percentage; the corpus build carries the memory guard alone, because it has no
-//! wall-clock bound.
+//! instead of competing for the same device. A measurement carries a stall stop
+//! (3 600 s without a completed work item) and a memory guard covering the
+//! process's resident set, swap growth since the run started and the system's
+//! free-memory percentage; the corpus build carries the memory guard alone,
+//! because it has no stall bound.
 //!
 //! The work items check the deadline at every clip read, detection chunk and
 //! corpus file, and the cheap process figure at every clip and corpus file;
 //! the system figures run at phase and file boundaries. A guard
-//! thread watches the wall clock every second and both figures every five, so a
+//! thread watches the progress clock every second and both figures every five, so a
 //! stop fires even while the measuring thread is inside one blocked device call.
 //! A report is written once, by whichever thread gets there first — a stop or a
 //! fatal error leaves what it measured, names the phase it stopped in, and exits
@@ -91,12 +95,24 @@
 //! `MAHBOT_MEASUREMENTS` points that write at another directory, which is how a run
 //! can be checked without editing the tree.
 //!
+//! # What the number is, and is not
+//!
+//! Three standing properties of this measurement are printed beside a complete run's
+//! summary, and they hold for every take. The positives are synthetic renders of a
+//! pinned speaker vector, not a person speaking. The prototype is enrolled from the
+//! same voice it then scores, so the recall figure is closed-set: it says the decision
+//! core recognises this material, not that it generalises to a person. The thresholds
+//! are derived from material drawn from the same phrase lists and noise generators as
+//! the scored negatives, so the false-reaction rate is fitted and evaluated on one
+//! distribution. The record is a table and carries none of this; a run that stopped
+//! before it finished says nothing about limits and prints nothing extra.
+//!
 //! # Measurement aids
 //!
 //! `--phases` takes a subset of the three measurements and `--voices` measures
 //! fewer than the ten clones. Both are measurement aids, and the classification is
 //! by value rather than by flag: a run that measures a subset, measures a short
-//! voice set, or is given a wall-clock, resident or swap-growth bound larger than
+//! voice set, or is given a stall, resident or swap-growth bound larger than
 //! the defaults reports `screened`, says why on its console, and
 //! leaves `WAKE-WORD-BENCH.md` alone even when it measured all three phases; while
 //! a run over all three phases and all eleven voices, inside the defaults, is the
@@ -114,7 +130,7 @@
 //! It is **built once, deliberately**, by the `wake-word-build` binary: rendering
 //! is never a side effect of measuring. That operation's only job is to leave the
 //! cache holding every clip a measurement needs and to say how many clips it reused
-//! and how many it rendered; it writes no report, and the one-hour measurement bound
+//! and how many it rendered; it writes no report, and the measurement's stall bound
 //! does not apply to it (the memory guards do). A measurement never renders: a clip
 //! it finds missing is a stop naming the shortfall and the build, not the start of a
 //! ninety-minute synthesis.
@@ -183,7 +199,7 @@ pub fn exit_code(error: &anyhow::Error) -> i32 {
 /// # Errors
 /// A missing or malformed input; a model or corpus failure; a corpus cache short
 /// of the clips the measurement needs (a measurement never renders); an
-/// enrolment that fails its consistency gate; the wall-clock stop; or the
+/// enrolment that fails its consistency gate; the stall stop; or the
 /// resident-set ceiling. The report is written for every one of those — a stop
 /// or a failure leaves what it measured, and a run whose denominator measured
 /// nothing writes its report and then exits non-zero. The device is the one
@@ -224,7 +240,7 @@ pub fn run() -> Result<()> {
     let report = Arc::new(Report::default());
     let watchdog = match Watch::install(
         "wake-word bench",
-        deadline,
+        deadline.clone(),
         ceiling,
         true,
         {
@@ -268,7 +284,7 @@ pub fn run() -> Result<()> {
     };
     eprintln!(
         "[wake-word] models {} · corpus {} · up to {} windows per real-audio pass (the clip \
-         sets run one per pass) · {} verification voices · stop {}s · ceiling {} MiB · lock {}",
+         sets run one per pass) · {} verification voices · stall {}s · ceiling {} MiB · lock {}",
         cfg.models.display(),
         cfg.corpus.display(),
         listen::GROUP,
@@ -295,7 +311,7 @@ pub fn run() -> Result<()> {
     // A panic inside a phase is a failed measurement, not a dead process: the report is
     // written for a failure too, and the reason names the device the run stopped on.
     let measured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        measure(&cfg, deadline, ceiling, &progress)
+        measure(&cfg, &deadline, ceiling, &progress)
     }))
     .unwrap_or_else(|payload| Err(crate::device::stopped(payload.as_ref())));
     // A denominator that measured nothing: a rate with no denominator.
@@ -449,7 +465,7 @@ fn resolve_device(prefix: &str) -> Result<crate::device::Asked> {
 /// The one classification that drives the report, the console and the record.
 ///
 /// `complete` is the benchmark itself: all three phases, all eleven voices, inside
-/// the default wall-clock, resident and swap-growth bounds, on the graphics device. A
+/// the default stall, resident and swap-growth bounds, on the graphics device. A
 /// run that measured a candidate — a subset of the phases, a short voice set, a larger
 /// bound or the processor — is `screened` and never writes the record, even when it
 /// measured everything; anything that stopped is named with the phase and the reason.
@@ -560,7 +576,48 @@ struct VoicePositives {
     voice: String,
     detected: usize,
     of: usize,
-    missed: Vec<String>,
+    missed: Vec<Miss>,
+}
+
+/// A positive the stream did not fire on: the clip, its shape, and what it reached
+/// against the bar.
+struct Miss {
+    label: String,
+    kind: PositiveKind,
+    turn: detect::Turn,
+}
+
+/// The shape of a positive clip: the bare wake phrase, or the phrase followed by a
+/// command.
+#[derive(Debug, PartialEq, Eq)]
+enum PositiveKind {
+    Bare,
+    PhrasePlusCommand,
+}
+
+impl PositiveKind {
+    /// The clip's category, from the tag its label carries: the bare phrase
+    /// renders are [`sets::HELD_OUT_WAKE_TAG`], the phrase-plus-command ones
+    /// [`sets::COMMAND_PLUS_SPEECH_TAG`]. The label is the clip's own identity, so
+    /// a reorder of the request list cannot misclassify it; a label carrying
+    /// neither tag is refused rather than silently classed.
+    fn of(label: &str) -> Option<Self> {
+        if label.contains(sets::HELD_OUT_WAKE_TAG) {
+            Some(Self::Bare)
+        } else if label.contains(sets::COMMAND_PLUS_SPEECH_TAG) {
+            Some(Self::PhrasePlusCommand)
+        } else {
+            None
+        }
+    }
+
+    /// The key the report states for a miss's shape.
+    const fn key(&self) -> &'static str {
+        match self {
+            Self::Bare => "bare",
+            Self::PhrasePlusCommand => "phrase+command",
+        }
+    }
 }
 
 /// The negative side: one row per speech stream, plus the non-speech stream.
@@ -585,6 +642,10 @@ struct VoiceNegatives {
     of: [usize; 3],
     /// Every clip that fired, named with its stream.
     fired_labels: Vec<String>,
+    /// Clips that produced no scored window (the gate never marked them as speech,
+    /// or their speech was too short to reach a stride): a legitimate non-test,
+    /// counted so an untested refusal is not read as a correct one.
+    untested: usize,
 }
 
 impl VoiceNegatives {
@@ -602,6 +663,8 @@ struct NonSpeech {
     fired: usize,
     of: usize,
     fired_labels: Vec<String>,
+    /// Clips that produced no scored window: a non-test, not a tested refusal.
+    untested: usize,
 }
 
 /// Run one phase under its own name, so a stop says which phase it stopped in.
@@ -655,7 +718,7 @@ fn open_corpus(
     synthesis_hash: String,
     missing: audio::Missing,
     progress: &Arc<Mutex<Progress>>,
-    deadline: Deadline,
+    deadline: &Deadline,
     ceiling: MemoryCeiling,
 ) -> Result<Synth> {
     Ok(Synth::new(
@@ -664,7 +727,7 @@ fn open_corpus(
         synthesis_hash,
         missing,
         Arc::clone(progress),
-        deadline,
+        deadline.clone(),
         ceiling,
     ))
 }
@@ -675,7 +738,7 @@ fn open_corpus(
 /// thread's own watch.
 fn measure(
     cfg: &BenchConfig,
-    deadline: Deadline,
+    deadline: &Deadline,
     ceiling: MemoryCeiling,
     progress: &Arc<Mutex<Progress>>,
 ) -> Result<()> {
@@ -819,15 +882,6 @@ fn measure(
             }
             Ok(Recall { voices: rows })
         })?;
-        for row in &recall.voices {
-            if !row.missed.is_empty() {
-                eprintln!(
-                    "[wake-word] missed positives in {}: {}",
-                    row.voice,
-                    row.missed.join(", ")
-                );
-            }
-        }
         Some(recall)
     } else {
         None
@@ -958,11 +1012,28 @@ fn report_json(
             .voices
             .iter()
             .map(|row| {
+                let missed: Vec<Value> = row
+                    .missed
+                    .iter()
+                    .map(|miss| {
+                        json!({
+                            "label": miss.label,
+                            "kind": miss.kind.key(),
+                            "applied": miss.turn.applied,
+                            "vetoed": miss.turn.vetoed,
+                            "best_cosine": miss.turn.best_cosine,
+                            "best_negative_cosine": miss.turn.best_negative_cosine,
+                            "best_rolling_sum": miss.turn.best_rolling_sum,
+                            "bar": miss.turn.bar,
+                        })
+                    })
+                    .collect();
                 json!({
                     "voice": row.voice,
                     "detected": row.detected,
                     "of": row.of,
                     "rate": rate(row.detected, row.of),
+                    "missed": missed,
                 })
             })
             .collect();
@@ -998,6 +1069,7 @@ fn report_json(
                 cell.insert("of".into(), json!(row.of()));
                 cell.insert("false_reactions".into(), json!(row.fired()));
                 cell.insert("rate".into(), json!(rate(row.fired(), row.of())));
+                cell.insert("untested".into(), json!(row.untested));
                 cell.insert("fired".into(), json!(row.fired_labels));
                 for category in Category::SPEECH {
                     let slot = category.index();
@@ -1053,6 +1125,7 @@ fn report_json(
                     "false_reactions": non_phrase.non_speech.fired,
                     "of": non_phrase.non_speech.of,
                     "rate": rate(non_phrase.non_speech.fired, non_phrase.non_speech.of),
+                    "untested": non_phrase.non_speech.untested,
                     "fired": non_phrase.non_speech.fired_labels,
                 },
             }),
@@ -1187,15 +1260,16 @@ fn warm_stream(enrollment: &Enrollment) -> DetectionStream {
     DetectionStream::warm(enrollment.clone())
 }
 
-/// Feed one voice's positive clips through its own warm stream, two seconds of
-/// silence between them. The stop and the resident-set ceiling are checked per
-/// clip, on top of the per-chunk check inside [`DetectionStream::feed`].
+/// Feed one voice's positive clips, each from the ear's initial state, with the
+/// inter-clip gap of silence after it. The stop and the resident-set ceiling are
+/// checked per clip, on top of the per-chunk check inside
+/// [`DetectionStream::feed`].
 fn measure_recognition(
     stream: &mut DetectionStream,
     listener: &mut listen::Listener,
     speaker: &Speaker,
     clips: &[audio::Clip],
-    deadline: Deadline,
+    deadline: &Deadline,
     ceiling: MemoryCeiling,
 ) -> Result<VoicePositives> {
     let gap = vec![0.0f32; sets::FILE_GAP_SAMPLES];
@@ -1203,11 +1277,18 @@ fn measure_recognition(
     let mut missed = Vec::new();
     for clip in clips {
         ceiling.check_process("recall")?;
-        let hit = feed_clip(stream, listener, &clip.samples, &gap, deadline, "recall")?;
-        if hit {
+        let outcome = feed_clip(stream, listener, &clip.samples, &gap, deadline, "recall")?;
+        outcome.require_heard(&clip.label)?;
+        if outcome.hit {
             detected += 1;
         } else {
-            missed.push(clip.label.clone());
+            let kind = PositiveKind::of(&clip.label)
+                .with_context(|| format!("positive {} carries neither shape tag", clip.label))?;
+            missed.push(Miss {
+                label: clip.label.clone(),
+                kind,
+                turn: outcome.turn,
+            });
         }
     }
     Ok(VoicePositives {
@@ -1225,25 +1306,30 @@ fn measure_false_reactions(
     listener: &mut listen::Listener,
     speaker: &Speaker,
     clips: &[(Category, audio::Clip)],
-    deadline: Deadline,
+    deadline: &Deadline,
     ceiling: MemoryCeiling,
 ) -> Result<VoiceNegatives> {
     let gap = vec![0.0f32; sets::FILE_GAP_SAMPLES];
     let mut fired = [0usize; 3];
     let mut of = [0usize; 3];
     let mut fired_labels = Vec::new();
+    let mut untested = 0usize;
     for (category, clip) in clips {
         ceiling.check_process("non-phrase")?;
         let slot = category.index();
         of[slot] += 1;
-        if feed_clip(
+        let outcome = feed_clip(
             stream,
             listener,
             &clip.samples,
             &gap,
             deadline,
             "non-phrase",
-        )? {
+        )?;
+        if !outcome.heard() {
+            untested += 1;
+        }
+        if outcome.hit {
             fired[slot] += 1;
             fired_labels.push(clip.label.clone());
         }
@@ -1253,6 +1339,7 @@ fn measure_false_reactions(
         fired,
         of,
         fired_labels,
+        untested,
     })
 }
 
@@ -1262,22 +1349,27 @@ fn measure_non_speech(
     enrollment: &Enrollment,
     listener: &mut listen::Listener,
     clips: &[audio::Clip],
-    deadline: Deadline,
+    deadline: &Deadline,
     ceiling: MemoryCeiling,
 ) -> Result<NonSpeech> {
     let mut stream = warm_stream(enrollment);
     let gap = vec![0.0f32; sets::FILE_GAP_SAMPLES];
     let mut fired_labels = Vec::new();
+    let mut untested = 0usize;
     for clip in clips {
         ceiling.check_process("non-phrase")?;
-        if feed_clip(
+        let outcome = feed_clip(
             &mut stream,
             listener,
             &clip.samples,
             &gap,
             deadline,
             "non-phrase",
-        )? {
+        )?;
+        if !outcome.heard() {
+            untested += 1;
+        }
+        if outcome.hit {
             fired_labels.push(clip.label.clone());
         }
     }
@@ -1285,16 +1377,19 @@ fn measure_non_speech(
         fired: fired_labels.len(),
         of: clips.len(),
         fired_labels,
+        untested,
     })
 }
 
-/// One clip's turn in a continuous stream.
+/// One clip's turn, heard from the ear's initial state.
 ///
-/// A fire during the clip's own samples is a detection of that clip, and so is
-/// a fire during the trailing silence while that clip's segment is still open
-/// — the trailing-silence flush, which is how a match on the phrase's last
-/// frames is counted. Once the segment boundary closes no further fire is
-/// possible; the rest of the two-second gap only re-arms the stream.
+/// The stream is reset before the clip is fed ([`DetectionStream::begin_clip`]), so
+/// nothing the previous clip decided reaches this one: the clip sets measure the
+/// decision core one clip at a time, and a clip is heard identically whether or not
+/// the clip before it fired. The inter-clip gap follows the clip — a fire inside the
+/// trailing silence while this clip's segment is still open is this clip's detection,
+/// which is how a match on the phrase's last frames is counted — and the next clip
+/// starts fresh regardless.
 ///
 /// The clip set is measured one window per resolve ([`warm_stream`]), so each
 /// [`feed`](DetectionStream::feed) leaves nothing queued; the flush at the end of
@@ -1303,30 +1398,62 @@ fn measure_non_speech(
 /// inside the clip it belongs to, rather than at the next clip's boundary.
 fn feed_clip(
     stream: &mut DetectionStream,
-    listener: &mut listen::Listener,
+    embed: &mut listen::Listener,
     samples: &[f32],
     gap: &[f32],
-    deadline: Deadline,
+    deadline: &Deadline,
     phase: &'static str,
-) -> Result<bool> {
-    let mut hit = feed_fired(stream, samples, listener, deadline, phase)?;
+) -> Result<ClipOutcome> {
+    stream.begin_clip();
+    let mut hit = feed_fired(stream, samples, embed, deadline, phase)?;
     let mut remaining = gap;
     while !remaining.is_empty() {
         let take = remaining.len().min(detect::FRAME_LENGTH);
         let (chunk, rest) = remaining.split_at(take);
         if stream.segment_open() {
-            hit |= feed_fired(stream, chunk, listener, deadline, phase)?;
+            hit |= feed_fired(stream, chunk, embed, deadline, phase)?;
         } else {
-            stream.feed(remaining, listener, deadline, phase)?;
+            stream.feed(remaining, embed, deadline, phase)?;
             break;
         }
         remaining = rest;
     }
-    stream.flush(listener, deadline, phase)?;
+    stream.flush(embed, deadline, phase)?;
     // Read after the flush whatever the clip already had: a fire the flush scored
     // belongs to this clip, and leaving it queued would credit it to the next one.
     let flushed = stream.take_fires();
-    Ok(hit || flushed > 0)
+    Ok(ClipOutcome {
+        hit: hit || flushed > 0,
+        turn: stream.take_turn(),
+    })
+}
+
+/// One clip's outcome: whether the stream fired on it, and the best figures the
+/// decision reached while it was fed.
+struct ClipOutcome {
+    hit: bool,
+    turn: detect::Turn,
+}
+
+impl ClipOutcome {
+    /// Whether the clip produced at least one scored window: the gate marked it as
+    /// speech and its speech reached a scoring stride. A clip that was not heard is
+    /// a deaf measurement for a positive and a non-test for a negative.
+    fn heard(&self) -> bool {
+        self.turn.applied > 0
+    }
+
+    /// Refuse a positive that produced no scored window: that is a broken
+    /// measurement, not a miss, so the run stops and names the clip rather than
+    /// recording it as a recall failure.
+    fn require_heard(&self, label: &str) -> Result<()> {
+        if !self.heard() {
+            bail!(
+                "positive {label} produced no scored window — the measurement is deaf, not a miss"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Feed one slice and report whether it fired, whether or not the slice ran to
@@ -1334,11 +1461,11 @@ fn feed_clip(
 fn feed_fired(
     stream: &mut DetectionStream,
     samples: &[f32],
-    listener: &mut listen::Listener,
-    deadline: Deadline,
+    embed: &mut listen::Listener,
+    deadline: &Deadline,
     phase: &'static str,
 ) -> Result<bool> {
-    let fed = stream.feed(samples, listener, deadline, phase);
+    let fed = stream.feed(samples, embed, deadline, phase);
     let fires = stream.take_fires();
     fed.map(|()| fires > 0)
 }
@@ -1421,6 +1548,19 @@ impl Report {
     }
 }
 
+/// A voiced signal whose VAD is speech throughout: the bench's own fixtures differ
+/// only in when they score a window, so the audio must not differ at all.
+#[cfg(test)]
+pub(crate) fn speech(seconds: f64) -> Vec<f32> {
+    let frames = (seconds * f64::from(listen::SAMPLE_RATE)) as usize;
+    (0..frames)
+        .map(|n| {
+            let t = n as f32 / listen::SAMPLE_RATE as f32;
+            (2.0 * std::f32::consts::PI * 220.0 * t).sin() * 0.6
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1491,6 +1631,7 @@ mod tests {
                 sets::PHRASE_IN_PASSING_CLIPS,
             ],
             fired_labels: vec![format!("{voice}/confusable_s800")],
+            untested: 0,
         }
     }
 
@@ -1521,6 +1662,135 @@ mod tests {
             .expect("an enrolment of identical utterances")
     }
 
+    /// A report names every missed positive with the bar it failed to clear, the
+    /// figures of the window that reached the best sum, and whether it was the bare
+    /// phrase or the phrase plus a command.
+    #[test]
+    fn a_report_carries_each_missed_positive_with_its_figures() {
+        let mut positives = vec![test_positives(voices::ENROLLED)];
+        positives[0].missed = vec![Miss {
+            label: "heldout_wake_s3032".into(),
+            kind: PositiveKind::Bare,
+            turn: detect::Turn {
+                applied: 5,
+                vetoed: 2,
+                best_rolling_sum: 0.8845,
+                bar: 1.056,
+                best_cosine: 0.8797,
+                best_negative_cosine: 0.8123,
+            },
+        }];
+        let progress = Progress {
+            recall: Some(Recall { voices: positives }),
+            ..Progress::default()
+        };
+        let report = report_json(&progress, "complete", 1.0, None);
+        let miss = &report["recognition"]["voices"][0]["missed"][0];
+        assert_eq!(miss["label"], "heldout_wake_s3032");
+        assert_eq!(miss["kind"], "bare");
+        assert_eq!(miss["applied"], 5);
+        assert_eq!(miss["vetoed"], 2);
+        assert!((miss["bar"].as_f64().expect("a bar") - 1.056).abs() < 1e-6);
+        assert!((miss["best_rolling_sum"].as_f64().expect("a sum") - 0.8845).abs() < 1e-6);
+        assert!((miss["best_cosine"].as_f64().expect("a cosine") - 0.8797).abs() < 1e-6);
+        assert!(
+            (miss["best_negative_cosine"]
+                .as_f64()
+                .expect("an anti cosine")
+                - 0.8123)
+                .abs()
+                < 1e-6
+        );
+    }
+
+    /// A positive is classified by the tag its label carries, not by its position in
+    /// the request list; a label with neither tag is refused.
+    #[test]
+    fn a_positive_is_classified_by_its_label_tag() {
+        assert_eq!(
+            PositiveKind::of("enrolled/heldout_wake_s3032"),
+            Some(PositiveKind::Bare)
+        );
+        assert_eq!(
+            PositiveKind::of("enrolled/command_other_s3106"),
+            Some(PositiveKind::PhrasePlusCommand)
+        );
+        assert_eq!(PositiveKind::of("enrolled/unknown_s1"), None);
+    }
+
+    /// A negative the gate never marked as speech is counted as untested, per voice
+    /// and on the non-speech stream, in the report and on the console.
+    #[test]
+    fn an_untested_negative_is_counted_not_read_as_a_refusal() {
+        let mut negatives = test_negatives(voices::ENROLLED);
+        negatives.untested = 2;
+        let progress = Progress {
+            non_phrase: Some(NonPhrase {
+                voices: vec![negatives],
+                non_speech: NonSpeech {
+                    fired: 0,
+                    of: sets::NON_SPEECH_CLIPS,
+                    fired_labels: Vec::new(),
+                    untested: 3,
+                },
+            }),
+            ..Progress::default()
+        };
+        let report = report_json(&progress, "complete", 1.0, None);
+        let cells = &report["false_reactions"]["non_phrase_set"];
+        assert_eq!(cells["speech"]["voices"][0]["untested"], 2);
+        assert_eq!(cells["non_speech"]["untested"], 3);
+        let lines = record::lines(&report);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("negatives enrolled") && line.contains("2 untested")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("non-speech") && line.contains("3 untested")),
+            "{lines:#?}"
+        );
+        // The record file carries the caveat too: its "0 of 17" is 0 fires over the
+        // clips the gate tested, not seventeen tested refusals.
+        assert!(
+            record::block(&report).contains("| non-speech | 0/17 (0.0 %) · 3 untested |"),
+            "{}",
+            record::block(&report)
+        );
+    }
+
+    /// A clip's outcome carries the turn its windows built, and the run refuses one
+    /// that scored no window: that is a deaf measurement, not a recall miss, while a
+    /// clip that was heard and still missed is a measured miss.
+    #[test]
+    fn a_clip_with_no_scored_window_is_refused_not_recorded_as_a_miss() {
+        let deaf = ClipOutcome {
+            hit: false,
+            turn: detect::Turn::default(),
+        };
+        assert!(!deaf.heard());
+        assert!(
+            deaf.require_heard("silent").is_err(),
+            "a clip that was never heard must stop the run"
+        );
+
+        let missed = ClipOutcome {
+            hit: false,
+            turn: detect::Turn {
+                applied: 2,
+                ..detect::Turn::default()
+            },
+        };
+        assert!(missed.heard());
+        assert!(
+            missed.require_heard("missed").is_ok(),
+            "a heard clip that missed is a measured miss"
+        );
+    }
+
     /// A run stopped before a phase measured anything must not carry that
     /// phase's rate at all — an absent section, never a null or a zero.
     #[test]
@@ -1548,6 +1818,7 @@ mod tests {
                     fired: 0,
                     of: sets::NON_SPEECH_CLIPS,
                     fired_labels: Vec::new(),
+                    untested: 0,
                 },
             }),
             ..Progress::default()
@@ -1584,6 +1855,7 @@ mod tests {
                     fired: 0,
                     of: sets::NON_SPEECH_CLIPS,
                     fired_labels: Vec::new(),
+                    untested: 0,
                 },
             }),
             ..Progress::default()
@@ -1646,7 +1918,7 @@ mod tests {
         assert_eq!(
             classify(&raised.screened_reasons(), &Ok(()), None, "inputs").0,
             "screened",
-            "a run given a larger wall-clock bound produces no recorded measurement"
+            "a run given a larger stall bound produces no recorded measurement"
         );
 
         // The bench has no processor record, so a take that ran on the processor is screened
@@ -1899,6 +2171,7 @@ mod tests {
                     fired: 1,
                     of: sets::NON_SPEECH_CLIPS,
                     fired_labels: vec!["non-speech/pink_noise_s42".into()],
+                    untested: 0,
                 },
             }),
             real: Some(measured_real(1.066, 0.807)),
@@ -1956,6 +2229,29 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("non-speech: 1/17 (5.9 %) in a stream of its own")),
             "{lines:#?}"
+        );
+        // A complete run states what its figures are and are not, beside the summary.
+        for limit in record::LIMITS {
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line == &format!("[wake-word] limit: {limit}")),
+                "the complete run does not state `{limit}`: {lines:#?}"
+            );
+        }
+    }
+
+    /// A run that stopped before it finished says nothing about limits: its numbers
+    /// are not the benchmark's, and the console does not claim they are read under
+    /// the same properties.
+    #[test]
+    fn a_stopped_run_prints_no_limits() {
+        let report = report_json(&eleven_voice_progress(), "aborted", 12.0, Some("recall"));
+        assert!(
+            !record::lines(&report)
+                .iter()
+                .any(|line| line.contains("limit:")),
+            "a stopped run claimed limits"
         );
     }
 

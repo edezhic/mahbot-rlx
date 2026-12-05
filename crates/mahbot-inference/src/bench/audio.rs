@@ -236,7 +236,7 @@ impl Synth {
         let elapsed = started.elapsed().as_secs_f64();
         // The disk write happens before the progress lock is taken: the guard
         // thread reads its phase and its counters through that lock, and a slow
-        // write must not be able to delay the wall-clock stop.
+        // write must not be able to delay the stall stop.
         write_cache(&path, &samples).with_context(|| {
             format!(
                 "cannot write the corpus clip `{text}` seed {seed} in {} to {}",
@@ -1255,7 +1255,7 @@ pub(crate) fn positive_requests(speaker: &Speaker) -> Vec<Request> {
             speaker: speaker.clone(),
             text: sets::WAKE_PHRASE,
             seed: sets::HELD_OUT_SEED_BASE + i as u64,
-            tag: "heldout_wake",
+            tag: sets::HELD_OUT_WAKE_TAG,
             noise_snr_db: None,
         })
         .collect();
@@ -1263,7 +1263,7 @@ pub(crate) fn positive_requests(speaker: &Speaker) -> Vec<Request> {
         speaker,
         sets::COMMAND_PLUS_SPEECH_PHRASES,
         sets::COMMAND_PLUS_SPEECH_SEED_BASE,
-        "command_other",
+        sets::COMMAND_PLUS_SPEECH_TAG,
     ));
     requests
 }

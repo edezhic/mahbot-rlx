@@ -224,7 +224,7 @@ pub(crate) fn select(
     asr: &Arc<Pair>,
     synth: &mut Synth,
     cfg: &BenchConfig,
-    deadline: Deadline,
+    deadline: &Deadline,
     ceiling: MemoryCeiling,
 ) -> Result<Selection> {
     let decoder =
@@ -359,7 +359,7 @@ fn check(
     synth: &mut Synth,
     clip: &mut listen::Clip<'_>,
     speaker: &Speaker,
-    deadline: Deadline,
+    deadline: &Deadline,
 ) -> Result<Vec<SentenceCheck>> {
     let requests = super::audio::probe_requests(speaker);
     let mut checks = Vec::with_capacity(requests.len());

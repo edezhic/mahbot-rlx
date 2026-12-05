@@ -401,20 +401,30 @@ impl Enrollment {
             .fold(0.0_f32, f32::max)
     }
 
-    /// Soft score in `[0, 1]` for a window embedding.
+    /// One window's score with the figures behind it, so a measurement can say how
+    /// far a missed positive fell short instead of only that it missed.
     ///
     /// A window closer to any anti-prototype than to the wake-word prototype is
-    /// rejected outright (score 0): the confusable near-miss resembles both, and
-    /// the discriminative margin lives in which prototype is closer. Otherwise
-    /// the positive cosine goes through the calibration floor.
+    /// rejected outright (soft 0): the confusable near-miss resembles both, and the
+    /// discriminative margin lives in which prototype is closer. Otherwise the
+    /// positive cosine goes through the calibration floor.
     #[must_use]
-    pub fn soft_score(&self, embedding: &[f32]) -> f32 {
-        let pos = self.positive_cosine(embedding);
-        let neg = self.max_negative_cosine(embedding);
-        if !self.negative_prototypes.is_empty() && neg > pos {
-            return 0.0;
+    pub fn score(&self, embedding: &[f32]) -> WindowScore {
+        let positive_cosine = self.positive_cosine(embedding);
+        let negative_cosine = self.max_negative_cosine(embedding);
+        let vetoed = !self.negative_prototypes.is_empty() && negative_cosine > positive_cosine;
+        let soft = if vetoed {
+            0.0
+        } else {
+            self.calibration
+                .soft_score(positive_cosine, &self.thresholds)
+        };
+        WindowScore {
+            positive_cosine,
+            negative_cosine,
+            vetoed,
+            soft,
         }
-        self.calibration.soft_score(pos, &self.thresholds)
     }
 
     /// The static rolling-sum firing threshold and the per-frame reset line,
@@ -423,6 +433,20 @@ impl Enrollment {
     pub fn geometry(&self) -> DetectionGeometry {
         DetectionGeometry::for_calibration(&self.calibration, &self.thresholds)
     }
+}
+
+/// One window's decision, before the rolling rule: the cosine against the
+/// prototype, the cosine against the nearest anti-prototype, whether the veto
+/// rejected the window, and the soft score the rolling window receives.
+pub struct WindowScore {
+    /// Cosine of the window against the wake prototype.
+    pub positive_cosine: f32,
+    /// Cosine against the nearest anti-prototype (0 when there are none).
+    pub negative_cosine: f32,
+    /// The anti-prototype veto zeroed this window.
+    pub vetoed: bool,
+    /// The soft score after the calibration floor and the veto.
+    pub soft: f32,
 }
 
 /// Distill the negative pool into up to [`MAX_NEGATIVE_PROTOTYPES`]
@@ -704,7 +728,7 @@ mod tests {
         )
         .expect("five identical utterances enrol");
         assert!((cosine(&enrollment.prototype, &l2_normalize(&[1.0f32; 16])) - 1.0).abs() < 1e-6);
-        assert!((enrollment.soft_score(&enrollment.prototype) - 1.0).abs() < 1e-6);
+        assert!((enrollment.score(&enrollment.prototype).soft - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -727,8 +751,8 @@ mod tests {
             negative_prototypes: vec![b],
             thresholds: Thresholds::DEFAULT,
         };
-        assert_eq!(enrollment.soft_score(&probe), 0.0);
-        assert!(enrollment.soft_score(&enrollment.prototype) > 0.9);
+        assert_eq!(enrollment.score(&probe).soft, 0.0);
+        assert!(enrollment.score(&enrollment.prototype).soft > 0.9);
     }
 
     #[test]

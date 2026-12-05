@@ -5,20 +5,39 @@
 //! The bench's two text surfaces — the console rows and the `WAKE-WORD-BENCH.md`
 //! tables — both read out of the report JSON the run itself wrote, so the console
 //! and the record cannot state a different number, and a row the report does not
-//! carry names its absence instead of printing a zero nobody measured.
+//! carry names its absence instead of printing a zero nobody measured. The console
+//! also states the limits a complete run's figures are read under ([`LIMITS`]); the
+//! record is a table and carries no prose.
 
 use serde_json::Value;
 
+use super::PositiveKind;
 use super::audio::Category;
 use super::config::BenchConfig;
 use super::rate;
 use super::sets;
 use super::voices;
+use crate::wake;
+
+/// What a complete run's number is, and what it is not: standing properties of this
+/// measurement, printed beside the summary and never written into the record. The
+/// record is a table; a reader who takes its recall for a person speaking, or its
+/// false-reaction rate for an open-set one, is reading it wrong.
+pub(super) const LIMITS: [&str; 3] = [
+    "the positives are synthetic renders of a pinned speaker vector, not a person speaking",
+    "the prototype is enrolled from the same voice it then scores, so recall is a closed-set figure",
+    "the thresholds are derived from material drawn from the same phrase lists and noise \
+     generators as the scored negatives, so the false-reaction rate is fitted and evaluated on \
+     one distribution",
+];
 
 /// The per-stream rows, on the console: the voice subset warning, each selected
 /// voice's identity, the similarity witness, one line per voice on each side, the
-/// pooled figures and the non-speech line — read out of the same report the record
-/// is built from, so the two cannot state a different number.
+/// enrolled voice's missed positives with the bar each fell short of (the clones'
+/// are counted and carried in the report), the untested-negative counts, the pooled
+/// figures and the non-speech line; a complete run then states the limits its figures
+/// are read under. All of it is read out of the same report the record is built from,
+/// so the two cannot state a different number.
 pub(super) fn console(report: &Value) {
     for line in lines(report) {
         eprintln!("{line}");
@@ -93,6 +112,30 @@ pub(super) fn lines(report: &Value) -> Vec<String> {
             row.cell()
         ));
     }
+    // Every missed positive, named with what it reached: the enrolled voice in full
+    // — the stream most of the pool's false reactions come from — and the clones
+    // counted here, with each of their misses carried in the report's JSON.
+    for row in &rows.positives {
+        if row.voice == voices::ENROLLED {
+            for miss in &row.missed {
+                lines.push(miss.line());
+            }
+        } else if !row.missed.is_empty() {
+            let bare = row
+                .missed
+                .iter()
+                .filter(|miss| miss.kind == PositiveKind::Bare.key())
+                .count();
+            lines.push(format!(
+                "[wake-word] missed positives in {}: {} ({} bare, {} {}); margins in the report",
+                row.voice,
+                row.missed.len(),
+                bare,
+                row.missed.len() - bare,
+                PositiveKind::PhrasePlusCommand.key()
+            ));
+        }
+    }
     lines.push(format!(
         "[wake-word] positives pooled: {}",
         rows.positives_pooled
@@ -114,7 +157,10 @@ pub(super) fn lines(report: &Value) -> Vec<String> {
             .map_or_else(|| UNAVAILABLE.to_string(), Pooled::line)
     ));
     lines.push(match &rows.non_speech {
-        Some(cell) => format!("[wake-word] non-speech: {cell} in a stream of its own"),
+        Some(cell) => format!(
+            "[wake-word] non-speech: {cell} in a stream of its own{}",
+            untested_suffix(rows.non_speech_untested)
+        ),
         None => format!("[wake-word] non-speech: {UNAVAILABLE}"),
     });
     if !rows.non_speech_fired.is_empty() {
@@ -122,6 +168,16 @@ pub(super) fn lines(report: &Value) -> Vec<String> {
             "[wake-word] non-speech fired: {}",
             rows.non_speech_fired.join(", ")
         ));
+    }
+    // A complete run states the limits its figures are read under; a run that
+    // stopped or measured a candidate claims nothing about them and prints nothing
+    // extra.
+    if report.get("status").and_then(Value::as_str) == Some(super::COMPLETE) {
+        lines.extend(
+            LIMITS
+                .iter()
+                .map(|limit| format!("[wake-word] limit: {limit}")),
+        );
     }
     lines
 }
@@ -163,6 +219,8 @@ struct Rows<'a> {
     positives_pooled: Option<Pooled>,
     /// The 17 non-speech clips' cell: one stream, no voice.
     non_speech: Option<String>,
+    /// Clips in the non-speech stream that produced no scored window.
+    non_speech_untested: Option<u64>,
     /// The non-speech clips that fired, as the report names them.
     non_speech_fired: Vec<&'a str>,
     /// The nodes the rows came from: both sides' `set` cells and the speech node, so
@@ -179,18 +237,23 @@ struct NegativeRow {
     categories: Vec<String>,
     /// The row's own overall.
     overall: String,
+    /// Clips that produced no scored window (never marked as speech, or speech too
+    /// short to reach a stride), when the report carries the count.
+    untested: Option<u64>,
 }
 
 impl NegativeRow {
     /// The console's row: the categories labelled, because no table header names
-    /// them there.
+    /// them there, and the untested count when it is not zero.
     fn labelled(&self) -> String {
-        Category::SPEECH
+        let mut line = Category::SPEECH
             .iter()
             .zip(&self.categories)
             .map(|(category, cell)| format!("{} {cell}", category.label()))
             .collect::<Vec<_>>()
-            .join(" · ")
+            .join(" · ");
+        line.push_str(&untested_suffix(self.untested));
+        line
     }
 }
 
@@ -198,6 +261,73 @@ struct PositiveRow {
     voice: String,
     /// `(detected, of)`, absent when the report carries no pair for the row.
     counts: Option<(usize, usize)>,
+    /// The positives the stream did not fire on, with the figures each reached.
+    missed: Vec<MissRow>,
+}
+
+/// One missed positive, read from the report: what it reached against the bar it
+/// had to clear. A clip that produced no scored window stops the run, so a miss is
+/// always a measured shortfall.
+struct MissRow {
+    label: String,
+    kind: String,
+    applied: Option<u64>,
+    vetoed: Option<u64>,
+    best_cosine: Option<f64>,
+    best_negative_cosine: Option<f64>,
+    best_rolling_sum: Option<f64>,
+    bar: Option<f64>,
+}
+
+impl MissRow {
+    fn read(entry: &Value) -> Self {
+        let number = |key: &str| entry.get(key).and_then(Value::as_f64);
+        Self {
+            label: text(entry.get("label")).to_string(),
+            kind: text(entry.get("kind")).to_string(),
+            applied: entry.get("applied").and_then(Value::as_u64),
+            vetoed: entry.get("vetoed").and_then(Value::as_u64),
+            best_cosine: number("best_cosine"),
+            best_negative_cosine: number("best_negative_cosine"),
+            best_rolling_sum: number("best_rolling_sum"),
+            bar: number("bar"),
+        }
+    }
+
+    /// The console's line: the bar the rolling sum had to reach and the shortfall —
+    /// or that the bar was reached but the fire was suppressed, which is a different
+    /// miss — the figures of the one window that reached that sum, and the window
+    /// count. A line whose core figures the report does not carry names its absence
+    /// rather than printing a zero nobody measured.
+    fn line(&self) -> String {
+        let head = format!("[wake-word] missed {} ({})", self.label, self.kind);
+        let (Some(applied), Some(best), Some(bar)) =
+            (self.applied, self.best_rolling_sum, self.bar)
+        else {
+            return format!("{head}: {UNAVAILABLE}");
+        };
+        let verdict = if best >= bar {
+            "reached the bar, suppressed".to_string()
+        } else {
+            format!("short by {:.4}", bar - best)
+        };
+        let mut line =
+            format!("{head}: best rolling sum {best:.4} against bar {bar:.4} ({verdict})");
+        if let Some(cosine) = self.best_cosine {
+            line.push_str(&format!(
+                " · the window at that sum: cosine {cosine:.4} against anchor {:.4}",
+                wake::POS_MATCH_COSINE_ANCHOR
+            ));
+            if let Some(negative) = self.best_negative_cosine {
+                line.push_str(&format!(", nearest anti {negative:.4}"));
+            }
+        }
+        line.push_str(&format!(" · {applied} windows"));
+        if let Some(vetoed) = self.vetoed {
+            line.push_str(&format!(", {vetoed} vetoed"));
+        }
+        line
+    }
 }
 
 impl PositiveRow {
@@ -231,6 +361,7 @@ impl<'a> Rows<'a> {
                     .map(|category| count_cell(entry.get(category.key()), "false_reactions"))
                     .collect(),
                 overall: count_cell(Some(entry), "false_reactions"),
+                untested: entry.get("untested").and_then(Value::as_u64),
             })
             .collect();
         let positives = array(
@@ -242,6 +373,10 @@ impl<'a> Rows<'a> {
         .map(|entry| PositiveRow {
             voice: text(entry.get("voice")).to_string(),
             counts: counts(Some(entry), "detected"),
+            missed: array(entry.get("missed"))
+                .iter()
+                .map(MissRow::read)
+                .collect(),
         })
         .collect();
         Self {
@@ -263,6 +398,9 @@ impl<'a> Rows<'a> {
             ),
             non_speech: counts(non_speech(report), "false_reactions")
                 .map(|(fired, of)| cell_of(fired, of)),
+            non_speech_untested: non_speech(report)
+                .and_then(|node| node.get("untested"))
+                .and_then(Value::as_u64),
             non_speech_fired: array(non_speech(report).and_then(|node| node.get("fired")))
                 .iter()
                 .filter_map(Value::as_str)
@@ -386,6 +524,15 @@ fn span_of(span: Option<&Value>) -> String {
 /// every row uses, so no figure is ever printed as a zero the run did not measure.
 pub(super) const UNAVAILABLE: &str = "not in the report";
 
+/// ` · 3 untested`, or nothing when the report carries no count or the count is
+/// zero: one rendering, so the console and the record never disagree on the case.
+fn untested_suffix(count: Option<u64>) -> String {
+    count
+        .filter(|untested| *untested > 0)
+        .map(|untested| format!(" · {untested} untested"))
+        .unwrap_or_default()
+}
+
 /// One row of the record's table: the figures the row states, or [`UNAVAILABLE`].
 fn row(body: &mut String, label: &str, figures: Option<String>) {
     body.push_str(&format!(
@@ -439,7 +586,15 @@ pub(super) fn block(report: &Value) -> String {
         "negative overall (pooled speech)",
         rows.negatives_pooled.as_ref().map(Pooled::cell),
     );
-    row(&mut body, "non-speech", rows.non_speech.clone());
+    // The non-speech cell names the clips the gate never marked as speech: a reader of the
+    // record alone must not read "0 of 17" as seventeen tested refusals.
+    row(
+        &mut body,
+        "non-speech",
+        rows.non_speech
+            .clone()
+            .map(|cell| format!("{cell}{}", untested_suffix(rows.non_speech_untested))),
+    );
     row(
         &mut body,
         "positives (pooled)",
@@ -701,4 +856,118 @@ fn rate_cell(fired: usize, of: usize) -> String {
 /// not carry it.
 fn count_cell(node: Option<&Value>, key: &str) -> String {
     counts(node, key).map_or_else(|| UNAVAILABLE.to_string(), |(fired, of)| cell_of(fired, of))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A miss's report entry with the figures a line reads; a test overrides the
+    /// fields it is about.
+    fn miss_json(overrides: Value) -> Value {
+        let mut entry = json!({
+            "label": "heldout_wake_s3032",
+            "kind": "bare",
+            "applied": 5,
+            "vetoed": 2,
+            "best_cosine": 0.8797,
+            "best_negative_cosine": 0.8123,
+            "best_rolling_sum": 0.8845,
+            "bar": 1.056,
+        });
+        let extra = overrides
+            .as_object()
+            .expect("miss overrides are a JSON object");
+        for (key, value) in extra {
+            entry
+                .as_object_mut()
+                .expect("the fixture is a JSON object")
+                .insert(key.clone(), value.clone());
+        }
+        entry
+    }
+
+    fn miss_row(overrides: Value) -> MissRow {
+        MissRow::read(&miss_json(overrides))
+    }
+
+    /// A miss carries the bar it failed to clear, its shortfall, the figures of the
+    /// one window that reached that sum, and the veto cost.
+    #[test]
+    fn a_missed_positive_carries_its_shortfall_and_veto_cost() {
+        let line = miss_row(json!({})).line();
+        for figure in [
+            "0.8845",
+            "1.0560",
+            "0.1715",
+            "0.8797",
+            "0.8123",
+            "5 windows",
+            "2 vetoed",
+        ] {
+            assert!(line.contains(figure), "{figure} missing from {line}");
+        }
+    }
+
+    /// A rolling sum that reached the bar without firing was suppressed, and the
+    /// line says so rather than reading as a zero shortfall.
+    #[test]
+    fn a_suppressed_clip_is_not_short_of_the_bar() {
+        let line = miss_row(json!({ "best_rolling_sum": 1.2 })).line();
+        assert!(line.contains("suppressed"), "{line}");
+        assert!(!line.contains("short by"), "{line}");
+    }
+
+    /// A report that lost a core figure names its absence instead of printing a
+    /// zero nobody measured.
+    #[test]
+    fn a_miss_that_lost_a_figure_names_its_absence() {
+        let miss = MissRow::read(&json!({
+            "label": "heldout_wake_s3032",
+            "kind": "bare",
+        }));
+        assert!(miss.line().ends_with(UNAVAILABLE), "{}", miss.line());
+    }
+
+    /// The console names the enrolled voice's misses in full and the clones' misses
+    /// as a counted summary, split by the shape of the positive.
+    #[test]
+    fn the_console_names_the_enrolled_misses_and_summarises_the_clones() {
+        let report = json!({
+            "recognition": {
+                "voices": [
+                    { "voice": "enrolled", "detected": 48, "of": 50,
+                      "missed": [miss_json(json!({}))] },
+                    { "voice": "voice01", "detected": 0, "of": 50,
+                      "missed": [
+                          miss_json(json!({ "label": "voice01/heldout_wake_s3001", "applied": 4,
+                                            "vetoed": 0, "best_cosine": 0.5,
+                                            "best_negative_cosine": 0.4,
+                                            "best_rolling_sum": 0.2 })),
+                          miss_json(json!({ "label": "voice01/command_other_s3101",
+                                            "kind": "phrase+command", "applied": 3,
+                                            "vetoed": 0, "best_cosine": 0.4,
+                                            "best_negative_cosine": 0.3,
+                                            "best_rolling_sum": 0.1 }))
+                      ] }
+                ]
+            }
+        });
+        let lines = lines(&report);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("missed heldout_wake_s3032")),
+            "{lines:#?}"
+        );
+        let clone = lines
+            .iter()
+            .find(|line| line.contains("missed positives in voice01"))
+            .unwrap_or_else(|| panic!("no clone summary: {lines:#?}"));
+        assert!(
+            clone.contains("2") && clone.contains("1 bare") && clone.contains("phrase+command"),
+            "{clone}"
+        );
+    }
 }

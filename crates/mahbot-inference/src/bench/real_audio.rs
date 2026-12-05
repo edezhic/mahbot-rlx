@@ -7,15 +7,17 @@
 //!
 //! One stream, and nothing carries between two runs of it: the detector, the
 //! adaptive state and the 3 s audio-clock cooldown carry across every file, with
-//! two seconds of digital silence between files (which closes the segment without
-//! touching the detector). A fire is one event: the stream's own audio-clock
-//! cooldown already suppresses a second one inside the same 3 s of audio.
+//! three and three-quarter seconds of digital silence between files. That silence
+//! closes the segment without touching the detector, and it outlasts a fire scored
+//! inside the trailing silence, so the next file is heard from its first hop. A
+//! fire is one event: the stream's own audio-clock cooldown already suppresses a
+//! second one inside the same 3 s of audio.
 //!
 //! The stream embeds its windows in groups of [`listen::GROUP`], so a file costs
 //! one encoder pass per group of windows rather than one per window. The group
 //! size is a fact of the run and is reported with it.
 //!
-//! The wall-clock stop is checked on every detection chunk and at every file; the
+//! The stall stop is checked on every detection chunk and at every file; the
 //! resident set and the two system figures are checked at every file, and the
 //! guard thread covers a blocked device call. A stop inside the phase still leaves
 //! what the files fed so far measured — files, audio hours, VAD-active hours and
@@ -143,7 +145,7 @@ pub(crate) fn run(
     cfg: &BenchConfig,
     pair: &Arc<Pair>,
     enrollment: &Enrollment,
-    deadline: Deadline,
+    deadline: &Deadline,
     ceiling: MemoryCeiling,
 ) -> Cut {
     let started = std::time::Instant::now();
@@ -154,7 +156,8 @@ pub(crate) fn run(
 
     // One stream for the whole sweep: the detector's audio clock, its cooldown and
     // its segment window carry from one file into the next, separated by a silent
-    // gap, so the sweep is one listener's hearing rather than one per file.
+    // gap longer than the cooldown, so the sweep is one listener's hearing rather
+    // than one per file.
     let mut stream = DetectionStream::grouped(enrollment.clone());
     let listener = match listen::GroupFront::build(pair, listen::MEL_FRAMES, &[listen::GROUP]) {
         Ok(listener) => Some(listener),
@@ -252,7 +255,7 @@ fn feed_files(
     listener: &mut impl Embedder,
     stream: &mut DetectionStream,
     gap: &[f32],
-    deadline: Deadline,
+    deadline: &Deadline,
     ceiling: MemoryCeiling,
     totals: &mut Totals,
 ) -> Result<()> {
@@ -292,7 +295,7 @@ fn feed_files(
 fn flush_and_take(
     stream: &mut DetectionStream,
     listener: &mut impl Embedder,
-    deadline: Deadline,
+    deadline: &Deadline,
     totals: &mut Totals,
     fed: bool,
 ) -> Result<()> {
@@ -323,6 +326,7 @@ mod tests {
     use crate::bench::detect;
     use crate::bench::detect::DetectionStream;
     use crate::bench::sets;
+    use crate::bench::speech;
     use crate::guard::{Deadline, MemoryCeiling};
     use crate::listen::Embedder;
     use crate::{listen, wake};
@@ -340,7 +344,7 @@ mod tests {
     /// The same container over a signal the VAD walks as speech throughout, so two runs
     /// that feed it differently differ in nothing but the feeding.
     fn voiced(path: &Path, secs: f64) {
-        write_wav(path, &tone(secs), 32_000.0);
+        write_wav(path, &speech(secs), 32_000.0);
     }
 
     fn write_wav(path: &Path, samples: &[f32], gain: f32) {
@@ -389,18 +393,6 @@ mod tests {
         DetectionStream::warm(enrollment())
     }
 
-    /// A voiced signal the VAD walks as speech throughout, so the streams below differ in
-    /// nothing but when they are fed and flushed.
-    fn tone(secs: f64) -> Vec<f32> {
-        let samples = (secs * f64::from(listen::SAMPLE_RATE)) as usize;
-        (0..samples)
-            .map(|n| {
-                let t = n as f32 / listen::SAMPLE_RATE as f32;
-                (2.0 * std::f32::consts::PI * 220.0 * t).sin() * 0.6
-            })
-            .collect()
-    }
-
     /// A stop that lands in the flush still leaves this file's fires and VAD hops in the
     /// report whose audio seconds were already credited: the measurement is taken before
     /// the flush's error leaves, and this is the only order that keeps a cut report's rate
@@ -410,10 +402,16 @@ mod tests {
         let mut stream = stream();
         let mut embed = Fixed;
         stream
-            .feed(&tone(4.0), &mut embed, Deadline::new(60), "test")
+            .feed(&speech(4.0), &mut embed, &Deadline::new(60), "test")
             .expect("a feed inside the bound");
         let mut totals = Totals::default();
-        let stopped = flush_and_take(&mut stream, &mut embed, Deadline::new(0), &mut totals, true);
+        let stopped = flush_and_take(
+            &mut stream,
+            &mut embed,
+            &Deadline::new(0),
+            &mut totals,
+            true,
+        );
         assert!(stopped.is_err(), "the expired deadline has to surface");
         assert!(
             totals.events > 0,
@@ -455,11 +453,11 @@ mod tests {
         let deadline = Deadline::new(600);
         for chunk in audio.chunks(detect::FRAME_LENGTH) {
             whole_stream
-                .feed(chunk, &mut embed, deadline, "test")
+                .feed(chunk, &mut embed, &deadline, "test")
                 .expect("a chunk");
         }
         whole_stream
-            .flush(&mut embed, deadline, "test")
+            .flush(&mut embed, &deadline, "test")
             .expect("a flush");
         take_measured(&mut whole_stream, &mut whole);
 
@@ -476,7 +474,7 @@ mod tests {
                 &mut Fixed,
                 &mut per_file_stream,
                 &gap,
-                Deadline::new(600),
+                &Deadline::new(600),
                 MemoryCeiling::process_only(4096),
                 &mut per_file,
             )
@@ -525,7 +523,7 @@ mod tests {
             &mut Fixed,
             &mut stream(),
             &vec![0f32; sets::FILE_GAP_SAMPLES],
-            Deadline::new(60),
+            &Deadline::new(60),
             MemoryCeiling::process_only(4096),
             &mut totals,
         )
@@ -576,7 +574,7 @@ mod tests {
             &mut Failing,
             &mut stream,
             &vec![0f32; sets::FILE_GAP_SAMPLES],
-            Deadline::new(60),
+            &Deadline::new(60),
             MemoryCeiling::process_only(4096),
             &mut totals,
         );
@@ -609,7 +607,7 @@ mod tests {
             &mut Fixed,
             &mut stream(),
             &vec![0f32; sets::FILE_GAP_SAMPLES],
-            Deadline::new(0),
+            &Deadline::new(0),
             MemoryCeiling::process_only(4096),
             &mut totals,
         );

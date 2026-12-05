@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The plumbing the two row-walking record runs share — the stand and the corpus
-//! run: one run at a time, the wall-clock stop and memory ceiling, one row measured
+//! run: one run at a time, the stall stop and memory ceiling, one row measured
 //! in a process of its own, and the one line a row prints for its parent. The
 //! wake-word bench measures in one process and shares only [`bound_reasons`] with
 //! this module; its report, guards and record are its own.
@@ -101,7 +101,7 @@ impl Heavy {
         }
         let watch = match Watch::install(
             label,
-            deadline,
+            deadline.clone(),
             ceiling,
             lock.is_some(),
             move || label,
@@ -127,7 +127,7 @@ impl Heavy {
     }
 
     pub(crate) fn deadline(&self) -> Deadline {
-        self.deadline
+        self.deadline.clone()
     }
 }
 
@@ -138,7 +138,7 @@ pub(crate) fn child(
     label: &'static str,
     named: &[(usize, &'static str)],
     marker: &'static str,
-    measure: impl Fn(usize, Bounds) -> Result<Reading>,
+    measure: impl Fn(usize, Bounds, &Deadline) -> Result<Reading>,
 ) {
     let [(index, name)] = named else {
         eprintln!(
@@ -149,11 +149,19 @@ pub(crate) fn child(
         std::process::exit(2);
     };
     let heavy = Heavy::child(label);
+    let deadline = heavy.deadline();
+    // The guard is installed before the device is settled: resolving the adapter can block,
+    // and a child that wedges there is a stall like any other — the one hang a guard exists
+    // to catch.
+    settle_device(label);
+    // The GPU peak's window: from the first thing a row's process does until the lifetime
+    // maximum is read in `Memory::finish`. The parent measures no row.
+    crate::report::sample_gpu();
     // A row that panics is a row that failed: the child's whole job is to report the one
     // row it measured, so a refusal after the device was chosen is named here — with the
     // row and the device it stopped on — rather than ending the process at the layer.
     let measured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        measure(*index, heavy.bounds())
+        measure(*index, heavy.bounds(), &deadline)
     }))
     .unwrap_or_else(|payload| Err(crate::device::stopped(payload.as_ref())));
     match measured {
@@ -171,13 +179,13 @@ pub(crate) fn child(
 
 /// Run this binary's child for one row and return its stdout: `index` names the
 /// row, `marker` marks the child, so a re-exec of the same binary measures exactly
-/// that row. A child that fails ends this process with its own code; a parent whose
-/// stop expires kills it and exits [`EXIT_STOPPED`].
+/// that row. A child that fails ends this process with its own code; a guard stop
+/// kills the row and exits [`EXIT_STOPPED`].
 pub(crate) fn row_process(
     exe: &Path,
     index: usize,
     marker: &'static str,
-    deadline: Deadline,
+    deadline: &Deadline,
     label: &'static str,
 ) -> String {
     use std::process::{Command, Stdio};
@@ -224,11 +232,9 @@ pub(crate) fn row_process(
             }
         }
         drop(slot);
-        if deadline.expired() {
-            end_row();
-            eprintln!("{label}: the wall-clock stop expired while a row ran — stopping");
-            std::process::exit(EXIT_STOPPED);
-        }
+        // The child carries its own guard and stops itself if it stalls; while it is
+        // alive this process is waiting on a healthy run, not stalled.
+        deadline.beat();
         std::thread::sleep(std::time::Duration::from_millis(200));
     };
     let out = stdout.join().unwrap_or_default();
@@ -448,14 +454,14 @@ pub(crate) fn walk(
     };
     let count = rows.len();
     eprintln!(
-        "{label}: {count} {} · stop {}s · ceiling {} MiB",
+        "{label}: {count} {} · stall {}s · ceiling {} MiB",
         if count == 1 { "row" } else { "rows" },
         deadline.secs(),
         bounds.max_rss_mib,
     );
     let mut readings = Vec::with_capacity(rows.len());
     for &index in rows {
-        let stdout = row_process(&exe, index, marker, deadline, label);
+        let stdout = row_process(&exe, index, marker, &deadline, label);
         let reading = match Reading::parse(&stdout) {
             Ok(reading) => reading,
             Err(error) => {
@@ -492,8 +498,9 @@ pub(crate) struct Mode {
     pub(crate) total: usize,
     /// Row `index`'s name: the token its table entry is found by.
     pub(crate) name: fn(usize) -> &'static str,
-    /// Measure row `index` in this process.
-    pub(crate) measure: fn(usize, Bounds) -> Result<Reading>,
+    /// Measure row `index` in this process, beating `deadline` at each of the row's
+    /// work items so a contended device is not mistaken for a stalled row.
+    pub(crate) measure: fn(usize, Bounds, &Deadline) -> Result<Reading>,
     /// Print the run's readings.
     pub(crate) print: fn(&[Reading]),
     /// The record's body and its input bullets, from the readings this run took.
@@ -523,15 +530,6 @@ pub(crate) fn record_run(mode: Mode) {
     // choice can only produce its own record, and an unforced run may produce either — so both
     // are prepared, and only a failure on the one the switch names stops the run.
     let row_child = std::env::var_os(marker).is_some();
-    if row_child {
-        // The child is the row: its device is settled before the sampler's window opens, so
-        // a run forced onto the processor starts no thread that could only watch a device
-        // it will not use.
-        settle_device(label);
-        // The GPU peak's window: from the first thing a row's process does until the
-        // lifetime maximum is read in `Memory::finish`. The parent measures no row.
-        crate::report::sample_gpu();
-    }
     if !row_child {
         // The switch is read once. A value that is not understood is refused here, before any
         // work, rather than after the arguments and the lock; a value that is understood names
@@ -827,7 +825,7 @@ pub(crate) fn bound_reasons(timeout: u64, max_rss: u64, swap_growth: u64) -> Vec
 
     let mut reasons = Vec::new();
     if timeout > DEFAULT_TIMEOUT_SECS {
-        reasons.push("the wall-clock bound is larger than the default");
+        reasons.push("the stall bound is larger than the default");
     }
     if max_rss > DEFAULT_MAX_RSS_MIB {
         reasons.push("the resident bound is larger than the default");

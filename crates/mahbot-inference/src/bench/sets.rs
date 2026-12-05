@@ -121,6 +121,8 @@ pub(crate) const UNRELATED_SEED_BASE: u64 = 2000;
 /// Recall set: [`HELD_OUT_WAKE_ONLY_CLIPS`] bare wake-phrase renderings.
 pub(crate) const HELD_OUT_SEED_BASE: u64 = 3000;
 pub(crate) const HELD_OUT_WAKE_ONLY_CLIPS: usize = 40;
+/// The tag a bare wake-phrase render's label carries.
+pub(crate) const HELD_OUT_WAKE_TAG: &str = "heldout_wake";
 
 /// Recall set: the wake phrase at the start of an utterance, followed by a
 /// command — the shape a user actually speaks.
@@ -137,6 +139,8 @@ pub(crate) const COMMAND_PLUS_SPEECH_PHRASES: &[&str] = &[
     "hey mahbot what time is the train",
 ];
 pub(crate) const COMMAND_PLUS_SPEECH_SEED_BASE: u64 = 3100;
+/// The tag a phrase-plus-command render's label carries.
+pub(crate) const COMMAND_PLUS_SPEECH_TAG: &str = "command_other";
 
 /// False-reaction set: the wake phrase mentioned in passing inside a longer
 /// utterance. Refusing these is success.
@@ -580,9 +584,15 @@ pub(crate) const REAL_AUDIO_FILES: &[(&str, &str, u64)] = &[
     ),
 ];
 
-/// Inter-file silence in the continuous stream: 2 s at 16 kHz, so
-/// the natural segment-boundary reset fires between files.
-pub(crate) const FILE_GAP_SAMPLES: usize = 32_000;
+/// The silence fed after each clip and between the sweep's files: 3.75 s at 16 kHz.
+/// In the clip sets it is the trailing silence a fire on the phrase's last frames is
+/// scored in, so that fire counts as the clip's. In the continuous real-audio sweep
+/// it is the inter-file gap: a fire can be scored anywhere in the trailing silence
+/// while the segment is still open, its cooldown runs from that position, and the
+/// segment must close again after the cooldown — so the gap outlasts two
+/// segment-close windows plus the cooldown, and the next file's first hop is never
+/// deaf.
+pub(crate) const FILE_GAP_SAMPLES: usize = 60_000;
 
 #[cfg(test)]
 mod tests {

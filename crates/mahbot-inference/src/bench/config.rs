@@ -130,7 +130,7 @@ impl Mode {
 #[derive(Debug, Clone)]
 pub(crate) struct BenchConfig {
     /// The operation these inputs were resolved for: the measurement or the
-    /// corpus build. The build writes no report and carries no wall-clock bound;
+    /// corpus build. The build writes no report and carries no stall bound;
     /// its console lines say so.
     pub mode: Mode,
     /// The one directory the role files are resolved against
@@ -175,7 +175,7 @@ pub(crate) struct BenchConfig {
 impl BenchConfig {
     /// Why this run is not the benchmark, in the order the reasons are checked. An
     /// empty list is the benchmark itself: all three phases, all eleven voices,
-    /// inside the default wall-clock, resident and swap-growth bounds. The record
+    /// inside the default stall, resident and swap-growth bounds. The record
     /// only carries that run.
     ///
     /// The device is the caller's to add, and only after the rows have run: the bench has
@@ -231,7 +231,7 @@ impl BenchConfig {
     ) -> Result<Self> {
         let flags = parse_flags(argv)?;
         // The build is not a measurement: it renders every clip of every voice,
-        // writes no report and has no wall-clock bound, so the measurement aids
+        // writes no report and has no stall bound, so the measurement aids
         // are refused rather than accepted and ignored.
         if mode == Mode::Build {
             let given_aids: Vec<String> = [REPORT, PHASES, VOICES, TIMEOUT]
@@ -242,7 +242,7 @@ impl BenchConfig {
             if !given_aids.is_empty() {
                 bail!(
                     "the corpus build is not a measurement — it renders every clip of every \
-                     voice, writes no report and has no wall-clock bound — so it takes no {}",
+                     voice, writes no report and has no stall bound — so it takes no {}",
                     given_aids.join(", ")
                 );
             }
@@ -989,7 +989,7 @@ mod tests {
             assert!(format!("{err:#}").contains("takes no"), "{argv:?}: {err:#}");
         }
         // The memory ceiling is a guard the build really carries, so it is a bound
-        // the build may be given — unlike the measurement's wall-clock stop.
+        // the build may be given — unlike the measurement's stall stop.
         let mut full = fixture.without("report");
         full.extend(args(&[("max-rss", "8192")]));
         assert_eq!(
