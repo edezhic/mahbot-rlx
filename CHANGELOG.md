@@ -25,6 +25,24 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Changed
 
+- **A transcription's cuts land in a pause, not on the quietest instant.** In speech the
+  quietest hop is almost never a pause between words — it is a stop closure inside a word,
+  deeper than any gap between words — so a cut that maximised quietness tore words across pieces
+  even when a real pause sat a fraction of a second away, and a word split across two pieces is
+  lost twice. A pause is now defined once (`transcribe::nearest_pause`) as a run of at least
+  208 ms that the voice-activity detector does not mark speech and whose energy stays below a
+  tenth of its span's own speech level — relative, because a quiet recording is lifted on the
+  way in. A cut lands at the **middle of the pause nearest its even share**, searching 1.5 s
+  either way (`PAUSE_REACH_HOPS`); with no pause in reach it falls back to the half second of
+  quietest-hop rule, so where speech does not pause nothing moves. `CUT_WINDOW_HOPS` is still
+  the half second the piece bound is derived from, so the search and the bound are separate: no
+  piece grows past 6.024 s, and `RUNG_CAPACITY`, `LISTEN_PIECE_PROMPT_ROWS` and `FRAME_RUNGS` do
+  not move. The one-shot path (`transcribe::read_whole`) now runs the detector for the cut
+  alone, so both places the product cuts audio share one notion of a pause. The cut-quality
+  counts, the wrong words per source and the rule's measured cost live in `transcribe::divide`
+  and `CUT_SECONDS`' doc comments; `CUT_SECONDS`' table is re-measured under the new rule and
+  `STAND.md` is re-taken.
+
 - **The declared minimum is 1.99.1**, the compiler `rust-toolchain.toml` already pins:
   `rust-version` in the workspace manifest — inherited by every member — now states the
   pin instead of 1.89, and `just check-toolchain` refuses a tree where the two disagree.

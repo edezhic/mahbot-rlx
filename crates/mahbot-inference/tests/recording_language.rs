@@ -15,7 +15,7 @@
 //! The window read here starts past the LibriVox disclaimer that opens `ru-a1` and `ru-a2`,
 //! whose only Latin content is a site name, so the bar judges speech and never an address. What a
 //! piece length costs was measured on the whole recordings, where the disclaimer is read too, and
-//! [`mahbot_inference::transcribe::CUT_SECONDS`]' note carries the `ru-a2` reading.
+//! [`mahbot_inference::transcribe::CUT_SECONDS`]' table carries the count.
 //!
 //! The routine round reads one recording — [`ROUTINE_RECORDING`]'s [`WINDOW_SECONDS`]-long
 //! window, the one that carries the rule's case. The whole pinned set is

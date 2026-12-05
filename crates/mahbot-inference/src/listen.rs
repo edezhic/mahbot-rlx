@@ -335,9 +335,10 @@ enum RungFront {
 }
 
 /// The capacity every rung's decode graph is compiled at: the longest piece a cut can
-/// leave — the shipped aim ([`CUT_SECONDS`](crate::transcribe::CUT_SECONDS)) plus the window a
-/// cut searches either side of its share — at its rung's prompt rows (fifteen fixed rows and
-/// the piece's audio tokens), plus that piece's token budget (`crate::transcribe::chunk_budget`)
+/// leave — the shipped aim ([`CUT_SECONDS`](crate::transcribe::CUT_SECONDS)) plus two half-second
+/// allowances, the bound `Cut::longest_piece_samples` is derived from and not the 1.5 s a cut may
+/// search for a pause — at its rung's prompt rows (fifteen fixed rows and the piece's audio
+/// tokens), plus that piece's token budget (`crate::transcribe::chunk_budget`)
 /// and the three ids a one-token declared language adds, rounded up to the next multiple of
 /// eight. A walk that outgrows the capacity grows its own graph, as any clip does.
 /// `the_capacity_is_the_longest_pieces_need` derives it from the shipped aim, so retuning the

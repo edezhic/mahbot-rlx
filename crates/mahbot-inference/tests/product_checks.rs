@@ -251,22 +251,20 @@ fn the_pinned_clip_reads_as_its_witness() {
 /// shipped aim, so a regression fails here because the words changed. Both are the
 /// recogniser's own reading, pinned as it said them — neither is checked against the
 /// recording, so neither is a transcript and neither is known to be closer than the other.
-/// Against the 7 s pin the movement is mixed. The Portuguese now names the site ("Librivox",
-/// "librivox.com") where that pin read "Revox" and "divulgs", and reads "Amor de predição" for
-/// "Amor Predição". The English moved on most of the passage — "they just hold the. Panel, we'll
-/// start at my far right", "My assumption is here" and "Walk to a cord and jump over a leap" are
-/// not in the pin, which read "pull the the start of my slide", "Your response is yes" and "afford
-/// to enjoy the luxury" there. Which is closer is not known here: this pin witnesses the output,
-/// and `tests/transcript_accuracy.rs` counts the recordings the accuracy material actually
-/// carries.
+/// The one-shot path cuts its input with the product's cut, so the pause rule moved the first
+/// of these and not the second: the Portuguese now reads "dedicatória" for "Dedicação",
+/// "livrevox" for "do Librivox" and "Amor de perdição" for "Amor de predição", while the English
+/// passage came back word for word as it was pinned. Which is closer is not known here: this pin
+/// witnesses the output, and `tests/transcript_accuracy.rs` counts the recordings the accuracy
+/// material actually carries.
 const LONG_READINGS: &[(&str, usize, &str)] = &[
     (
         stand::RECOGNITION_RECORDING,
         30,
-        "Dedicação e introdução de amor de perdição. Esta é uma gravação do Librivox, todas as \
-         gravações do Librivox estão em domínio público. Para mais informações ou para ser \
-         voluntário, por favor visite librivox.com. gravado por Sandra Luna. Amor de predição de \
-         Camilo Castelo Branco. Dedicatória e introdução ao ilustreíssimo",
+        "dedicatória e introdução de amor de perdição esta é uma gravação livrevox, todas as \
+         gravações livrevox estão em domínio público. Para mais informações ou para ser voluntário \
+         Por favor, visite librivox.com. gravado por Sandra Luna, Amor de Perdição de Camilo \
+         Castelo Branco dedicatória e introdução ao ilustreíssimo",
     ),
     (
         "speech/us-gov/speech-us-gov-0130.wav",

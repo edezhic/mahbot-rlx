@@ -26,10 +26,10 @@ use sha2::{Digest, Sha256};
 /// and no other product check reads it.
 pub const LISTEN_CLIP: &str = "speech/us-gov/speech-us-gov-0109.wav";
 /// Recognition: the clip is [`LISTEN_CLIP`], read as the pieces the cut leaves of
-/// it — 1 967 mel frames and 332 prompt rows across them — and 77 generated tokens.
+/// it — 1 967 mel frames and 332 prompt rows across them — and 78 generated tokens.
 pub const LISTEN_FRAMES: usize = 1_967;
 pub const LISTEN_PROMPT_ROWS: usize = 332;
-pub const LISTEN_GENERATED: usize = 77;
+pub const LISTEN_GENERATED: usize = 78;
 /// The prompt rows of one recognition piece at the rung the longest piece is compiled at:
 /// 80 audio rows and the 15 text ones. The shape a prompt graph is built at, not a
 /// reading's total; `listen`'s `the_capacity_is_the_longest_pieces_need` holds it to the
@@ -45,21 +45,22 @@ pub const LISTEN_PIECE_PROMPT_ROWS: usize = 95;
 // digits, and do not spend a round chasing one back.
 /// `digest(generated ids ++ next ++ eos flag ++ written)` over every piece — the
 /// reading's own answer digest, printed as `digest=`.
-pub const LISTEN_ANSWER_DIGEST: u64 = 0x3e9d_d855_ae00_c441;
+pub const LISTEN_ANSWER_DIGEST: u64 = 0x1b32_0d18_50c6_5ada;
 /// SHA-256 of the decoded transcript, in UTF-8.
 pub const LISTEN_TRANSCRIPT_SHA256: &str =
-    "bcb7446d5c7eff2638a00cb29e78c763cbd514b5b970eb6259e089c7fede022b";
+    "2223f6a8b3d4efe43d466f163081344d8f94cdc0ee43864139e7d2894e8e2a2c";
 /// The reading of the pinned clip as the shipped cut produced it — the words a run's transcript
 /// must read as, up to [`LISTEN_MOVED_WORDS`]. It is the recogniser's own reading, taken as it
 /// said it and not checked against the recording: a witness of the output, whose accuracy
-/// `tests/transcript_accuracy.rs` measures. The pieces the cut leaves set it, so the aim moved it:
-/// at 5 s it is 53 words against the 7 s pin's 47, with `was`→`is`, `of`→`on` and
-/// `fudging`→`plugging`, and a six-word tail ("but you then read the signs") the 7 s cut never
-/// read.
+/// `tests/transcript_accuracy.rs` measures. The pieces the cut leaves set it, so the aim and the
+/// cut's rule moved it: at 5 s it is 53 words against the 7 s pin's 47, with `was`→`is`, `of`→`on`
+/// and a six-word tail ("but you then read the signs") the 7 s cut never read; cutting in a pause
+/// then moved `plugging`→`fudging`, `you`→`he` and the punctuation after `infiltration`, with the
+/// rest of the sentence and its word count unchanged — the same clip, its pieces cut elsewhere.
 pub const LISTEN_TRANSCRIPT: &str = "There were emails discovered by the Department of Energy, \
      which we made public, that indicated that. At least there is a perception that some of the \
-     scientists who are working and developing these. Mathematical models on water infiltration \
-     were plugging the data. Quote unquote. So there was, but you then read the signs.";
+     scientists who are working and developing these. Mathematical models on water infiltration, \
+     were fudging the data. Quote unquote. So there was, but he then read the signs.";
 /// Words of [`LISTEN_TRANSCRIPT`] a run may differ in and still read as it: one
 /// moved token lands in one word, and two such moves are still the same sentence.
 /// The word count itself must match — a move across a space merges or splits a
@@ -72,9 +73,9 @@ pub const LISTEN_MOVED_WORDS: usize = 2;
 pub const STAND_RECOGNITION_SHORT_SHA256: &str =
     "ddb855ce801c62184f7bdbee892b89ca60ebb1d08b4569d89fc302f720039ce3";
 pub const STAND_RECOGNITION_TYPICAL_SHA256: &str =
-    "ddb8dfa0dfdf735a44ccb96ac1ea18d7aa1a8cfbd87deb05f598dab34cd63bd5";
+    "a402f633e6313d8c77e98ea678e8dbcca95d9080e4fbdbe17342fba94aa8d41b";
 pub const STAND_RECOGNITION_LONG_SHA256: &str =
-    "46919e4ca2770e6964e1d2f3cf6347a27237ef4b9e73ab474d01ca455fe8d341";
+    "68c6c074f6c9a8f2bf53a99946107611bcbf77144c51b39391f31b61cb3f8e17";
 
 /// The stand's two synthesis rows at their draw seed: `digest(&waveform)` and
 /// the waveform's length. A witness, not a gate — the round trip (the render

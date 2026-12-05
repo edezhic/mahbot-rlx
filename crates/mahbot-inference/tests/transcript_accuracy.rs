@@ -8,8 +8,8 @@
 //! Every other pin in this crate holds the model's output to itself, or to a reading the tree
 //! pins as the recogniser said it (`product_checks::LONG_READINGS`). This one compares a
 //! reading with what was said, at word level, across a set of sources. Its number is what
-//! chooses [`transcribe::CUT_SECONDS`] and the cut's window shape; it is a measurement, not a
-//! gate.
+//! chooses [`transcribe::CUT_SECONDS`], the cut's window shape and the rule that places a cut;
+//! it is a measurement, not a gate.
 //!
 //! # The count
 //!
@@ -61,14 +61,25 @@
 //! arm, and [`arms`] says which aims it leaves out and why. Run with
 //! `just mahbot-transcript-accuracy`.
 //!
+//! # The cut
+//!
+//! Every arm also reports the cut-quality count beside its words: how many pieces its division
+//! makes and how many of those cuts land on speech, under the definition
+//! [`transcribe::cut_quality`] states. The `previous` arm — the rule the tree
+//! shipped before a cut looked for a pause, the quietest hop in the half second
+//! ([`Cut::quietest_at`]) — runs beside the shipped one, so both are counted on one tree and
+//! the same audio. The seam column below counts a different defect: a word duplicated across a
+//! boundary, which the material barely shows, not a word torn in half by one.
+//!
 //! # The seam
 //!
 //! A region can open with the word the region before it ended on, which a de-duplication at
 //! the seam would remove. The `seams` column counts them, and at the shipped aim it is zero on
 //! every source. A helper that would remove those, and could also delete a repetition the
 //! speaker made, does not earn its place; the one the crate carried was removed. What the cut
-//! does about seams is place them where the speech pauses — [`transcribe::CUT_TWO_SIDED`]'s
-//! business, priced in [`transcribe::CUT_SECONDS`].
+//! does about seams is place them where the speech pauses — `transcribe::nearest_pause`'s
+//! business, reached either side of a share by [`transcribe::CUT_TWO_SIDED`] and priced in
+//! [`transcribe::CUT_SECONDS`].
 
 use std::path::{Path, PathBuf};
 
@@ -310,8 +321,8 @@ fn sources(root: &Path, value: &serde_json::Value) -> Vec<Source> {
 
 /// One entry read at one arm: its reading, the regions it returned, how many were read,
 /// the wrong-word count against its reference span, the seams where a region opens with the
-/// word the one before it ended on — what a seam de-duplication would have to remove — and
-/// the seconds each piece it read actually held.
+/// word the one before it ended on — what a seam de-duplication would have to remove — the
+/// seconds each piece it read actually held, and the plan's own cut-quality count.
 struct Count {
     wrong: usize,
     words: usize,
@@ -320,12 +331,16 @@ struct Count {
     heard: usize,
     seams: usize,
     pieces: Vec<f64>,
+    cuts: usize,
+    on_speech: usize,
+    plan_longest: usize,
 }
 
 fn read_entry(transcriber: &mut Transcriber, entry: &Entry, cut: Cut) -> Count {
     let offset = (entry.skip_seconds * f64::from(transcribe::RATE)).round() as usize;
     let audio = host::wav_mono_16k(&entry.audio.path.display().to_string(), offset, usize::MAX)
         .unwrap_or_else(|error| panic!("{}: {error:#}", entry.audio.path.display()));
+    let quality = transcribe::cut_quality(&audio, cut);
     let out = transcriber
         .transcribe_with_cut(&audio, transcribe::RATE, cut)
         .unwrap_or_else(|error| panic!("{}: {error:#}", entry.audio.path.display()));
@@ -354,10 +369,19 @@ fn read_entry(transcriber: &mut Transcriber, entry: &Entry, cut: Cut) -> Count {
         heard: heard.len(),
         seams,
         pieces,
+        cuts: quality.cuts,
+        on_speech: quality.on_speech,
+        plan_longest: quality.longest_samples,
     }
 }
 
-/// The arms the run measures: the shipped cut first, then the requested sweep.
+/// The arms the run measures: the shipped cut first, the rule it replaced beside it, then the
+/// requested sweep.
+///
+/// The `previous` arm is [`Cut::quietest_at`] at the shipped aim and shape — the quietest hop in
+/// the half second, whether it is a pause or a dip inside a word — so the cut-quality count and
+/// the wrong words are compared on one tree and the same audio rather than against a figure from
+/// an older take.
 ///
 /// An aim longer than the ladder's top rung is named and left out rather than run: the cut
 /// caps every piece at the ladder, so the arm would measure a shorter aim than it names, and
@@ -365,7 +389,13 @@ fn read_entry(transcriber: &mut Transcriber, entry: &Entry, cut: Cut) -> Count {
 /// `MAHBOT_ACCURACY_AIMS` (`7,6,5,4,3,2,1`) and `MAHBOT_ACCURACY_SHAPES` (`back,both`) select
 /// the sweep; an arm that is the shipped cut is not measured twice.
 fn arms() -> Vec<(String, Cut)> {
-    let mut cuts = vec![("shipped".to_string(), Cut::SHIPPED)];
+    let mut cuts = vec![
+        ("shipped".to_string(), Cut::SHIPPED),
+        (
+            "previous".to_string(),
+            Cut::quietest_at(transcribe::CUT_SECONDS, transcribe::CUT_TWO_SIDED),
+        ),
+    ];
     let aims: Vec<usize> = match std::env::var("MAHBOT_ACCURACY_AIMS") {
         Ok(value) => value
             .split(',')
@@ -445,6 +475,9 @@ fn the_wrong_word_count_per_source_and_aim() {
                 heard: 0,
                 seams: 0,
                 pieces: Vec::new(),
+                cuts: 0,
+                on_speech: 0,
+                plan_longest: 0,
             };
             for entry in &source.entries {
                 let count = read_entry(&mut transcriber, entry, *cut);
@@ -455,9 +488,12 @@ fn the_wrong_word_count_per_source_and_aim() {
                 total.heard += count.heard;
                 total.seams += count.seams;
                 total.pieces.extend_from_slice(&count.pieces);
+                total.cuts += count.cuts;
+                total.on_speech += count.on_speech;
+                total.plan_longest = total.plan_longest.max(count.plan_longest);
             }
             // The piece length the arm actually produced, beside the aim it is labelled with: a
-            // piece's even share is at most the aim and a cut may move it a window either way, so
+            // piece's even share is at most the aim and a cut may move it by the search reach, so
             // a piece can run past the aim and the two must be read together or the label hides
             // what was measured. The median is over the pieces the call read: a refused piece
             // leaves no boundary in the output — it merges with the background beside it when the
@@ -479,6 +515,15 @@ fn the_wrong_word_count_per_source_and_aim() {
                 total.seams,
                 total.pieces.len(),
                 total.pieces.last().copied().unwrap_or(0.0),
+            );
+            // The cut-quality count beside the words. The rule does not change how many cuts a
+            // division makes — only the aim does — so between two rules at one aim this line moves
+            // because the cuts landed elsewhere, not because there are more or fewer of them.
+            println!(
+                "  cut-quality   cuts={:<4} on-speech={:<4} plan-longest={:.3}s",
+                total.cuts,
+                total.on_speech,
+                total.plan_longest as f64 / f64::from(transcribe::RATE),
             );
         }
     }
@@ -506,9 +551,9 @@ fn covered(intervals: &[(usize, usize)], start: usize, end: usize) -> bool {
 /// it that the 7 s arm read comes back unread — a piece that used to be answered with text is not
 /// answered with nothing.
 ///
-/// The 7 s arm reproduces the previous record's division — shares at most the aim, each cut at
-/// the quietest hop in the half second before its share — so the comparison is the aim's, and the
-/// two arms differ in the guard as well: each runs its own cut's threshold.
+/// The 7 s arm reproduces the previous record's division — shares at most the aim, each cut on
+/// the quietest hop of the half second before it ([`Cut::quietest_at`]) — so the comparison is
+/// the aim's, and the two arms differ in the guard as well: each runs its own cut's threshold.
 ///
 /// The region count is the acceptance surface; the second reading is the property behind it,
 /// because the aim moves the tiling and a merge is a region count that falls without a word
@@ -533,7 +578,7 @@ fn pinned_recordings_keep_their_readings() {
         .collect();
     let mut transcriber =
         Transcriber::open_product(support::ceiling_mib()).expect("the product's transcriber opens");
-    let before = Cut::at(7, false);
+    let before = Cut::quietest_at(7, false);
     let mut measured = 0;
     for recording in &readings {
         if recording.verify().is_none() {

@@ -22,9 +22,10 @@ serves every lane while no lane's answer depends on another's history
 One process on an M3 Pro 18 GiB, release, at capacity 181 — a 111-row prompt plus a 70-token
 budget, the geometry the attempt priced. The product's rung path compiles its decode graph at 160
 instead ([`listen.rs`](../crates/mahbot-inference/src/listen.rs)'s `RUNG_CAPACITY`): the longest
-piece a 5 s aim can leave, 6.02 s — the aim plus the window a cut searches either side of its
-share — at its 640-frame rung's 95-row prompt, plus that piece's 61-token budget and the three
-ids a declared language adds, 159 rounded up to the next multiple of eight. Every lane ratio
+piece a 5 s aim can leave, 6.02 s — the aim plus two half-second allowances, the bound
+`Cut::longest_piece_samples` is derived from and not the 1.5 s a cut may search for a pause — at its
+640-frame rung's 95-row prompt, plus that piece's 61-token budget and the three ids a declared
+language adds, 159 rounded up to the next multiple of eight. Every lane ratio
 below is at planes 13 % larger than the product's, so each pass here reads more attention than
 the same route would at 160. Each arm is one graph, warmed, then the median of nine passes; the
 arms ran in one process, one after another (1, 4, 6, 8), not round-robin. The 6- and 8-lane arms

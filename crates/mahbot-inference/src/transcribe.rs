@@ -8,15 +8,15 @@
 //! the detector, the tagger and the recogniser over that plan.
 //!
 //! The plan is pure. The span builder takes the detector's per-hop mask as an
-//! argument, the cut takes the audio only to find the quietest hop near it, and the
+//! argument, the cut takes the audio and that mask to find a pause near it, and the
 //! guard takes the region's own duration — so it is testable on a machine with no
 //! models and no audio. [`Transcriber`] wires the recogniser and the tagger to the
-//! plan, and `read_whole` is the same plan without the two front ends: the input
-//! cut and read piece by piece, which is what the one-shot listening path answers
-//! with. One call over one input returns the regions tiling it exactly, or an error
-//! saying why the call could not finish. The dependency runs both ways on purpose:
-//! [`crate::listen`] owns the recogniser, and what decides whether a pass's words
-//! stand — the cut and the guards — belongs to the plan, so that is where
+//! plan, and `read_whole` is the same plan without the spans and the tagger: the
+//! input cut and read piece by piece, which is what the one-shot listening path
+//! answers with. One call over one input returns the regions tiling it exactly, or an
+//! error saying why the call could not finish. The dependency runs both ways on
+//! purpose: [`crate::listen`] owns the recogniser, and what decides whether a pass's
+//! words stand — the cut and the guards — belongs to the plan, so that is where
 //! `listen::recognise` comes for it.
 //!
 //! The rules are deliberately asymmetric. A start is the detector's own hop and
@@ -71,18 +71,19 @@ pub const HANGOVER_HOPS: usize = 25;
 /// in place. The top rung is above the longest piece a cut can leave
 /// (`Cut::longest_piece_samples` is capped at it), so no piece is ever truncated to fit.
 ///
-/// The product's own pieces reach the 640-frame rung — the aim plus the window a cut searches
-/// either side of its share, 6.02 s or 602 frames, padded to that rung — and the shorter rungs
-/// serve the pieces a division leaves shorter than that. A rung no call reaches is never compiled:
-/// 768 is kept for the accuracy measurement's longer aims, and as the cap
-/// `Cut::longest_piece_samples` is held to.
+/// The product's own pieces reach the 640-frame rung — the aim plus two half-second allowances,
+/// the bound `Cut::longest_piece_samples` is derived from and not the 1.5 s a cut may search for
+/// a pause, 6.02 s or 602 frames, padded to that rung — and the shorter rungs serve the pieces a
+/// division leaves shorter than that. A rung no call reaches is never compiled: 768 is kept for
+/// the accuracy measurement's longer aims, and as the cap `Cut::longest_piece_samples` is held to.
 pub const FRAME_RUNGS: [usize; 6] = [128, 256, 384, 512, 640, 768];
 /// The length every cut aims at, in seconds: a stretch of speech longer than it is divided into
 /// the **fewest equal pieces whose even share respects it**, so pieces are typically shorter than
-/// the aim — the shipped row's medians are 0.58–0.80 of it — and a cut moves a share by up to one
-/// search window each way, so a piece can run past the aim by two windows (6.02 s at a 5 s aim).
-/// That is why the accuracy measurement reports the median piece beside every arm, per source:
-/// the aim bounds the share, not the piece.
+/// the aim — the shipped row's medians are 0.58–0.80 of it — and a cut moves a share by up to
+/// [`PAUSE_REACH_HOPS`] each way, so a piece can run past the aim, up to the bound
+/// `Cut::longest_piece_samples` holds it to (6.02 s at a 5 s aim) and no further. That is why
+/// the accuracy measurement reports the median piece beside every arm, per source: the aim
+/// bounds the share, not the piece.
 ///
 /// The aim is chosen for accuracy across the measured sources with real voice messages first,
 /// inside the 4–5 s band the product holds it to. The sweep read one second at a time from the
@@ -92,38 +93,40 @@ pub const FRAME_RUNGS: [usize; 6] = [128, 256, 384, 512, 640, 768];
 ///
 /// | arm | control (367 words) | voice messages (726) | far field (424) |
 /// |---|---|---|---|
-/// | 7 s, one-sided | 6.1 s · 95 | 4.1 s · 155 | 2.9 s · 178 |
-/// | 7 s, two-sided | 6.0 s · 97 | 4.0 s · 148 | 2.9 s · 178 |
-/// | 6 s, one-sided | 5.2 s · 78 | 3.6 s · 150 | 2.9 s · 177 |
-/// | 6 s, two-sided | 5.2 s · 85 | 3.6 s · 135 | 2.9 s · 174 |
-/// | 5 s, one-sided | 4.0 s · 68 | 3.3 s · 141 | 2.9 s · 173 |
-/// | **5 s, two-sided (shipped)** | **4.0 s · 58** | **3.2 s · 128** | **2.9 s · 171** |
-/// | 4 s, one-sided | 3.6 s · 61 | 2.8 s · 142 | 2.7 s · 163 |
-/// | 4 s, two-sided | 3.6 s · 61 | 2.8 s · 133 | 2.6 s · 155 |
-/// | 3 s, one-sided | 2.8 s · 63 | 2.3 s · 144 | 2.1 s · 147 |
-/// | 3 s, two-sided | 2.7 s · 54 | 2.3 s · 147 | 2.2 s · 147 |
-/// | 2 s, one-sided | 1.9 s · 85 | 1.6 s · 173 | 1.5 s · 164 |
-/// | 2 s, two-sided | 1.9 s · 76 | 1.7 s · 173 | 1.6 s · 160 |
+/// | 7 s, one-sided | 6.1 s · 93 | 4.1 s · 155 | 2.9 s · 178 |
+/// | 7 s, two-sided | 6.0 s · 94 | 4.0 s · 148 | 2.9 s · 178 |
+/// | 6 s, one-sided | 5.2 s · 78 | 3.6 s · 147 | 2.9 s · 177 |
+/// | 6 s, two-sided | 5.2 s · 82 | 3.6 s · 138 | 2.9 s · 174 |
+/// | 5 s, one-sided | 4.0 s · 67 | 3.3 s · 139 | 2.9 s · 173 |
+/// | **5 s, two-sided (shipped)** | **4.0 s · 56** | **3.3 s · 132** | **2.9 s · 171** |
+/// | 4 s, one-sided | 3.6 s · 58 | 2.8 s · 140 | 2.7 s · 163 |
+/// | 4 s, two-sided | 3.6 s · 49 | 2.8 s · 137 | 2.6 s · 155 |
+/// | 3 s, one-sided | 2.7 s · 63 | 2.4 s · 141 | 2.2 s · 144 |
+/// | 3 s, two-sided | 2.7 s · 54 | 2.4 s · 148 | 2.2 s · 142 |
+/// | 2 s, one-sided | 1.8 s · 73 | 1.7 s · 170 | 1.5 s · 161 |
+/// | 2 s, two-sided | 1.9 s · 70 | 1.8 s · 162 | 1.7 s · 151 |
 /// | 1 s, one-sided | 0.9 s · 160 | 0.8 s · 380 | 0.8 s · 275 |
-/// | 1 s, two-sided | 0.9 s · 133 | 0.9 s · 346 | 0.9 s · 219 |
+/// | 1 s, two-sided | 0.9 s · 123 | 1.0 s · 344 | 0.9 s · 215 |
 ///
-/// Every median is below its aim, which is what the aim bounding the share means. The far
+/// Every median is at or below its aim, which is what the aim bounding the share means (the
+/// 1 s arm's voice-message cell prints 1.0 s because the median rounds up to it). The far
 /// field's clips are mostly under the 5–7 s aims — their median is 3.39 s — so most come
 /// back whole, and the ten of 63 longer than 5 s (two longer than 7 s, the longest 14.89 s)
 /// are cut. Its median piece is 2.9 s there, below the clips' own median because a piece is
 /// the clip's speech rather than the clip; from 4 s down the aim cuts more of them, and the
 /// two-sided cut's median falls from 2.6 s at 4 s to 0.9 s at 1 s.
 ///
-/// Inside the band the sources disagree: the control and the voice-message set read best at 5 s
-/// (58 and 128, against 61 and 133 at 4 s) and the far field at 4 s (155, against 171 at 5 s).
-/// The shipped value is the voice-message set's best length — the realistic material the product
-/// is for — and it is also the length at which the LibriVox disclaimer reads as Russian speech:
-/// `ru-a2`'s announcement comes back «Пожалуйста, посетите веб-сайт librivox.org.» at 5 s and as
-/// "website librivox.org" at 4 s, an English word substituted for spoken Russian, which the
-/// recording-language rule does not undo. Below the band the control and the far field keep
-/// falling to 3 s (54 and 147) while the voice-message set is nineteen words worse there
-/// (147 against 128). The band is the product's bound, not a measured optimum, and what it costs
-/// is stated rather than hidden.
+/// Inside the band the sources disagree: the control reads best at 4 s (49, against 56 at 5 s)
+/// and the voice-message set at 5 s (132, against 137 at 4 s), while the far field keeps falling
+/// to 3 s (142, against 155 at 4 s and 171 at 5 s) — below the band, where the voice-message set
+/// is 16 words worse (148 against 132). The shipped value is the voice-message set's best length
+/// — the realistic material the product is for — so the band's other end costs that set 5 words
+/// and buys the control 7. The band is the product's bound, not a measured optimum, and what it
+/// costs is stated rather than hidden.
+///
+/// **The table is measured under the pause rule** (`divide`): the sweep that chose the aim ran
+/// with the cut landing on the quietest hop, so most cells moved when the cut learned to look for
+/// a pause, and only arms of one table compare with each other.
 ///
 /// Every row is today's division at its own aim, so the rows compare with each other; the
 /// division that reads a stretch 1.5 aims long as one piece was measured and not taken, and
@@ -133,18 +136,33 @@ pub const FRAME_RUNGS: [usize; 6] = [128, 256, 384, 512, 640, 768];
 /// second the ladder's top rung admitted, and the transcript is the product's first duty, so
 /// the aim follows the count. `tests/transcript_accuracy.rs` is the measurement.
 ///
-/// The cost is measured, not assumed: `STAND.md`'s shipped take of the pinned 318 s row is
-/// 21.73 s cold and 20.86 s warm, against the previous take of that same row at the 7 s aim,
-/// 19.51 s / 18.86 s — about a tenth more on both columns, not the share the piece count
-/// suggests, because the encoder is padding-dominated and the pieces decode in batches.
+/// The cost is measured, not assumed: under the quietest-hop rule the 7 s → 5 s aim took
+/// `STAND.md`'s 318 s row from 19.51 s cold and 18.86 s warm to 21.73 s / 20.86 s — about a
+/// tenth more on both columns, not the share the piece count suggests, because the encoder is
+/// padding-dominated and the pieces decode in batches. The pause rule's own price is stated with
+/// the rule (`divide`), and the record's current take carries both changes at once.
 pub const CUT_SECONDS: usize = 5;
-/// How far a cut may search for a quiet hop, either side of a piece's even share (0.5 s): back
-/// from the share always, and past it when [`CUT_TWO_SIDED`] is set. A cut lands on the quietest
-/// hop in that window, so it sits in a pause rather than in a word.
+/// How far a cut may move a piece's even share when it finds no pause (0.5 s): back from the
+/// share always, and past it when [`CUT_TWO_SIDED`] is set. This constant is both the fallback
+/// search's half width and the allowance `Cut::longest_piece_samples` is derived from, which is
+/// why the pause search is a constant of its own: [`PAUSE_REACH_HOPS`] may reach further without
+/// moving the longest piece a cut can leave.
 pub const CUT_WINDOW_HOPS: usize = 32;
+/// How far a cut may look for a pause, either side of a piece's even share (1.5 s). The search
+/// reaches past the share when [`CUT_TWO_SIDED`] is set, exactly as the fallback window does,
+/// and a piece is still held to `Cut::longest_piece_samples` by the clamps in `divide`: a
+/// wider search moves where the cut lands, never how long a piece may be.
+pub const PAUSE_REACH_HOPS: usize = 96;
+/// The shortest run of quiet hops that is a pause (208 ms: the 200 ms floor rounded up to the
+/// detector's own 256-sample grid; it resolves nothing below about 64 ms in any case).
+pub const PAUSE_MIN_HOPS: usize = 13;
+/// A pause hop's energy as a fraction of its span's own speech level (−20 dB): below it the hop
+/// is silence rather than a word. Relative, because a quiet recording is lifted on the way in
+/// and an absolute level would call a whole quiet recording speech.
+pub const PAUSE_LEVEL: f64 = 0.1;
 /// Whether the window reaches past a piece's even share as well as back from it. Two-sided, the
-/// cut finds a pause in either direction, and a piece may run past its share by the window on
-/// either side.
+/// cut finds a pause in either direction, and a piece may run past its share by the reach on
+/// either side (still inside `Cut::longest_piece_samples`).
 ///
 /// The shape is chosen by the same measurement the aim is: [`CUT_SECONDS`]' table carries both
 /// shapes at every aim. Two-sided is better or level on every source at 4 s and at 5 s; it loses
@@ -155,9 +173,9 @@ pub const CUT_TWO_SIDED: bool = true;
 ///
 /// The product has one cut — [`Cut::SHIPPED`] — and every recording is read by it. The type
 /// exists so the accuracy measurement (`tests/transcript_accuracy.rs`) can read one recording
-/// at several aims and window shapes and compare the counts; nothing in the product chooses a
-/// cut per recording, speaker or language. Hidden from the crate's public documentation: it is
-/// the measurement's hook, not the product's.
+/// at several aims, window shapes and rules and compare the counts; nothing in the product
+/// chooses a cut per recording, speaker or language. Hidden from the crate's public
+/// documentation: it is the measurement's hook, not the product's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct Cut {
@@ -165,23 +183,52 @@ pub struct Cut {
     aim_seconds: usize,
     /// Whether the window reaches past a piece's even share as well as back from it.
     two_sided: bool,
+    /// How the hop a piece ends on is chosen.
+    rule: Rule,
+}
+
+/// How a cut chooses the hop a piece ends on. Private: [`Cut::quietest_at`] is the only way to
+/// ask for anything but the shipped rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rule {
+    /// The shipped rule: the middle of the pause nearest a piece's even share, and the quietest
+    /// hop in the half second when no pause is in reach ([`divide`] states both).
+    Pause,
+    /// The rule [`Rule::Pause`] replaced, kept so the measurement counts both on one tree: the
+    /// quietest hop in the half second around the share, whether it is a pause or a dip inside
+    /// a word.
+    Quietest,
 }
 
 impl Cut {
     /// The cut every product call runs: the constants above, and no other.
     pub const SHIPPED: Cut = Cut::at(CUT_SECONDS, CUT_TWO_SIDED);
 
-    /// A cut at `aim_seconds` with the given window shape — the measurement's arms.
+    /// A cut at `aim_seconds` with the given window shape, under the shipped rule — the
+    /// measurement's arms.
     ///
     /// # Panics
     /// On an aim of zero seconds: a span is divided by the aim, and there are no zero-second
     /// pieces to divide it into.
     #[must_use]
     pub const fn at(aim_seconds: usize, two_sided: bool) -> Self {
+        Cut::with(aim_seconds, two_sided, Rule::Pause)
+    }
+
+    /// The same cut under the rule the tree shipped before it — the quietest hop in the half
+    /// second around the share, pause or not: the measurement's "before" arm, so the two are
+    /// counted on the same audio and the same tree.
+    #[must_use]
+    pub const fn quietest_at(aim_seconds: usize, two_sided: bool) -> Self {
+        Cut::with(aim_seconds, two_sided, Rule::Quietest)
+    }
+
+    const fn with(aim_seconds: usize, two_sided: bool, rule: Rule) -> Self {
         assert!(aim_seconds > 0, "a cut's aim is at least one second");
         Cut {
             aim_seconds,
             two_sided,
+            rule,
         }
     }
 
@@ -191,10 +238,21 @@ impl Cut {
         self.aim_seconds * RATE as usize
     }
 
-    /// An upper bound on the longest piece a cut can leave, in samples: the aim plus two search
-    /// windows, the two-sided cut's bound and a window more than a one-sided cut's, capped at the
-    /// top of the ladder so the cut respects it rather than widens it. A piece's own share is at
-    /// most the aim and a cut moves it by at most one window each way, so no piece passes this.
+    /// How far a cut looks either side of a piece's even share, in hops: the pause reach for
+    /// the shipped rule, and the window [`Cut::longest_piece_samples`] is derived from for the
+    /// rule that has no pause to look for.
+    const fn reach_hops(self) -> usize {
+        match self.rule {
+            Rule::Pause => PAUSE_REACH_HOPS,
+            Rule::Quietest => CUT_WINDOW_HOPS,
+        }
+    }
+
+    /// An upper bound on the longest piece a cut can leave, in samples: the aim plus two
+    /// [`CUT_WINDOW_HOPS`] allowances, the two-sided cut's bound and one allowance more than a
+    /// one-sided cut's, capped at the top of the ladder so the cut respects it rather than
+    /// widens it. [`divide`] clamps every cut to it, so no piece passes it however far the cut
+    /// searched for its pause.
     #[must_use]
     pub(crate) const fn longest_piece_samples(self) -> usize {
         let longest = self.aim_samples() + 2 * CUT_WINDOW_HOPS * HOP_SAMPLES;
@@ -228,6 +286,19 @@ const MASK_STACK_BYTES: usize = 128 * 1024;
 /// and what the calling thread runs when there is no thread or no need for one.
 fn mask_of(audio: &[f32]) -> Vec<bool> {
     vad::speech_mask(audio, &mut earshot::Detector::default())
+}
+
+/// The one conditioning an input gets before a cut reads it: a quiet recording is lifted by one
+/// gain over the whole input ([`host::speech_gain`]), so every mark the plan finds stays where it
+/// is. Nothing is trimmed and nothing is dropped — a trim would move every boundary in the file.
+/// `prepare_speech` (the tests' harness) is the single-shot path's conditioning and does drop a
+/// loud pre-roll; that is why the product's path may not reuse it. Returns the gain it applied.
+fn condition(audio: &mut Cow<'_, [f32]>) -> f32 {
+    let gain = host::speech_gain(audio);
+    if gain != 1.0 {
+        audio.to_mut().iter_mut().for_each(|value| *value *= gain);
+    }
+    gain
 }
 
 /// A span of the analysed input, in samples.
@@ -303,55 +374,212 @@ fn speech_spans(mask: &[bool], samples: usize) -> Vec<Span> {
 /// piece of speech and must not be reported as one.
 pub const MIN_CHUNK_SAMPLES: usize = MIN_SPEECH_HOPS * HOP_SAMPLES;
 
+/// The per-hop energy of one input, and the detector's mask beside it: what a cut reads to tell
+/// a pause from a dip inside a word. Built once per input — one pass over the audio — and read
+/// by every cut of every span.
+struct Hops {
+    /// The RMS of each whole hop, on the detector's own grid: entry `h` is the hop that starts
+    /// at `h * HOP_SAMPLES`.
+    rms: Vec<f64>,
+    /// The detector's per-hop answer, [`crate::vad::speech_mask`]'s.
+    mask: Vec<bool>,
+}
+
+impl Hops {
+    fn of(audio: &[f32], mask: Vec<bool>) -> Self {
+        Hops {
+            rms: audio
+                .chunks_exact(HOP_SAMPLES)
+                .map(|hop| {
+                    (hop.iter()
+                        .map(|v| f64::from(*v) * f64::from(*v))
+                        .sum::<f64>()
+                        / HOP_SAMPLES as f64)
+                        .sqrt()
+                })
+                .collect(),
+            mask,
+        }
+    }
+
+    fn energy(&self, hop: usize) -> f64 {
+        self.rms.get(hop).copied().unwrap_or(0.0)
+    }
+
+    fn speech(&self, hop: usize) -> bool {
+        self.mask.get(hop).copied().unwrap_or(false)
+    }
+
+    /// Whether `sample` lands on speech: a hop within [`CUT_EDGE_HOPS`] of it is one the detector
+    /// marks and whose energy reaches [`PAUSE_LEVEL`] of `level`, its span's own speech level
+    /// ([`Hops::level`]) — the threshold [`nearest_pause`] reads. This is the cut-quality metric's
+    /// whole definition: a cut in a pause is further than two hops from any word, and one in a stop
+    /// closure is not.
+    fn on_speech(&self, sample: usize, level: f64) -> bool {
+        let floor = level * PAUSE_LEVEL;
+        let hop = sample / HOP_SAMPLES;
+        (hop.saturating_sub(CUT_EDGE_HOPS)..=hop + CUT_EDGE_HOPS)
+            .any(|h| self.speech(h) && self.energy(h) >= floor)
+    }
+
+    /// The span's own speech level: the median hop energy over the hops the detector marks
+    /// speech in it, so a quiet passage is measured against itself rather than against the
+    /// recording's loudest minute. A span with no speech hop falls back to all of them.
+    fn level(&self, span: Span) -> f64 {
+        let lo = span.start / HOP_SAMPLES;
+        let hi = (span.end / HOP_SAMPLES).min(self.rms.len());
+        let mut levels: Vec<f64> = (lo..hi)
+            .filter(|hop| self.speech(*hop))
+            .map(|hop| self.rms[hop])
+            .collect();
+        if levels.is_empty() {
+            levels = (lo..hi).map(|hop| self.rms[hop]).collect();
+        }
+        if levels.is_empty() {
+            return 0.0;
+        }
+        levels.sort_by(|a, b| a.total_cmp(b));
+        levels[levels.len() / 2]
+    }
+}
+
+/// **A pause**, defined once and read by every cut: a maximal run of at least [`PAUSE_MIN_HOPS`]
+/// hops that the detector does not mark speech and whose energy stays below [`PAUSE_LEVEL`] of
+/// the span's own speech level ([`Hops::level`]). All three are needed. The length is what rules
+/// out a stop closure inside a word (30–80 ms, and deeper than any gap between words); the energy
+/// is what rules out speech that is merely quiet; and the mask is what keeps a stretch the
+/// detector hears as speech — a low voiced passage, the hangover after a word — from being read
+/// as silence. Dropping the mask alone moves several of the measured sources' cuts back onto
+/// speech.
+///
+/// The hop `nearest_pause` returns is the run's **middle**, the hop furthest from speech on both
+/// sides, so a piece boundary in a pause loses neither the word before it nor the one after. A run
+/// is at least [`PAUSE_MIN_HOPS`] long, so its middle is at least six hops past the window's
+/// start, and a cut never falls below the `lo` the caller clamped the piece bound with.
+fn nearest_pause(hops: &Hops, level: f64, target: usize, lo: usize, hi: usize) -> Option<usize> {
+    let floor = level * PAUSE_LEVEL;
+    let target = target / HOP_SAMPLES;
+    // The last hop the input has, and the last one the window reaches.
+    let last = hops.rms.len().checked_sub(1)?.min(hi / HOP_SAMPLES);
+    // The distance of the nearest middle seen so far, and that middle: the first pause wins a
+    // tie, so two runs equally close to the share do not make the cut depend on scan order.
+    let mut best: Option<(usize, usize)> = None;
+    let mut run: Option<usize> = None;
+    for hop in lo / HOP_SAMPLES..=last + 1 {
+        if hop <= last && !hops.speech(hop) && hops.rms[hop] < floor {
+            run.get_or_insert(hop);
+            continue;
+        }
+        if let Some(start) = run.take()
+            && hop - start >= PAUSE_MIN_HOPS
+        {
+            let middle = (start + hop) / 2;
+            let distance = middle.abs_diff(target);
+            if best.is_none_or(|(nearest, _)| distance < nearest) {
+                best = Some((distance, middle));
+            }
+        }
+    }
+    best.map(|(_, middle)| middle * HOP_SAMPLES)
+}
+
 /// `span` divided into the **fewest whole equal pieces the aim allows** — every even share is at
 /// most the aim, so a stretch of 1.1 aims is two pieces of 0.55, not one of 1.1 — and each cut
-/// lands on the quietest hop in the window its shape allows around that share, either side of it
-/// on the two-sided cut and back from it on the one-sided one, so a cut sits in a pause rather
-/// than in a word and the span's trailing silence never becomes a piece of its own.
+/// lands in the **middle of the pause nearest that share** within [`PAUSE_REACH_HOPS`] either
+/// side of it (past it too when [`CUT_TWO_SIDED`] is set), so a cut sits in a silence and not in
+/// a word, and the span's trailing silence never becomes a piece of its own. When no pause is in
+/// reach the cut falls back to the quietest hop in the half second around the share
+/// ([`CUT_WINDOW_HOPS`]) — the rule the tree shipped everywhere, kept for the places speech does
+/// not pause.
 ///
-/// The aim is **the most a share may be, not the length a piece is**: a cut moves the share by at
-/// most one window, so a piece lands shorter than the aim, or past it by up to two windows on the
-/// two-sided cut and one on the one-sided one; [`CUT_SECONDS`]' table reports each source's
-/// median piece beside its count.
+/// **Why not the quietest hop everywhere.** In speech the quietest hop is almost never a pause:
+/// it is a stop closure inside a word, deeper than any gap between words. Cutting there tears a
+/// word across two pieces, and a torn word is lost twice. [`cut_quality`] counts a cut as landing
+/// on speech ([`Hops::on_speech`]), and the count per source, at the shipped aim and shape and on
+/// the same audio, is:
 ///
-/// **The division that was not taken**, measured at the shipped aim with the guard held at its
-/// aim: cutting a stretch into as many whole pieces as the aim fits into it, so that a stretch
-/// 1.5 aims long is read as one piece, reads 91 / 169 / 178 wrong words on the control, the
-/// voice-message set and the far field, where dividing by the aim reads 58 / 128 / 171 — worse
-/// on every source, by 33, 41 and 7 words. Longer pieces are not better readings, so a share
-/// stays at most the aim.
+/// | source | quietest hop | pause |
+/// |---|---|---|
+/// | the control reading (28 cuts) | 11 | 7 |
+/// | the stand's 318 s recording (53) | 18 | 8 |
+/// | the voice-message clips (35) | 23 | 21 |
+/// | the far-field clips (3) | 3 | 3 |
+///
+/// The clean reading and the long recording are what this moves; the voice-message set holds
+/// few clean pauses to find, and the far-field set is barely cut at all, so its three cuts are a
+/// regression guard that constrains almost nothing.
+///
+/// **The product's measure is the wrong words**, and [`CUT_SECONDS`]' table is where they are
+/// counted per source. At the shipped configuration, under the two rules on the same audio: the
+/// control reading 58 → 56, the voice-message clips 128 → 132, the far-field clips 171 → 171. The
+/// clean reading falls by two words of 367 and the realistic set costs four of 726 — a gain on
+/// cuts landing in a pause is not a gain in wrong words, and only the latter is the product's.
+///
+/// The aim is **the most a share may be, not the length a piece is**: a cut moves the share by up
+/// to the reach, so a piece lands shorter than the aim, or past it up to
+/// [`Cut::longest_piece_samples`]; [`CUT_SECONDS`]' table reports each source's median piece
+/// beside its count.
+///
+/// **The division that was not taken**: cutting a stretch into as many whole pieces as the aim
+/// fits into it, so that a stretch 1.5 aims long is read as one piece, was measured at the shipped
+/// aim with the guard held at its aim and under the rule this one replaced — 91 / 169 / 178 wrong
+/// words on the control, the voice-message set and the far field, where dividing by the aim read
+/// 58 / 128 / 171, worse on every source by 33, 41 and 7 words. Longer pieces are not better
+/// readings, so a share stays at most the aim.
 ///
 /// Equal shares are kept, because what they replaced — a run of full pieces and a short
 /// remainder — was answered with nothing. No piece passes [`Cut::longest_piece_samples`]: each
 /// cut is clamped to what the pieces still to come can serve, so neither the piece a cut ends
-/// nor the tail after it overruns it. `tests/transcript_accuracy.rs` is the count.
-fn divide(cut: Cut, span: Span, audio: &[f32]) -> Vec<Span> {
+/// nor the tail after it overruns it, however far the cut looked for its pause.
+/// `tests/transcript_accuracy.rs` is the count.
+///
+/// **What the rule costs.** The pinned 318 s recording read under both rules in one process
+/// ([`Cut::quietest_at`] is the arm, `Cut::SHIPPED` the product's) puts the pause rule's median
+/// 0.34 s longer — 22.83 s against 22.49 s over four paired rounds whose pairs straddle zero. The
+/// mechanism is the piece mix: a cut in a pause leaves pieces nearer the aim, and so more of them
+/// at the 640-frame rung, which is the padding the encoder pays; `MAHBOT_PHASE_SPLIT`'s rung census
+/// prints the count. A take's own row moves by more than this with no code of its own changed, so
+/// `STAND.md` alone does not attribute it.
+fn divide(cut: Cut, span: Span, hops: &Hops) -> Vec<Span> {
     let aim = cut.aim_samples();
     let longest = cut.longest_piece_samples();
     let len = span.end.saturating_sub(span.start);
     let count = len.div_ceil(aim);
+    let reach = cut.reach_hops() * HOP_SAMPLES;
     let window = CUT_WINDOW_HOPS * HOP_SAMPLES;
+    let level = hops.level(span);
     let mut out = Vec::with_capacity(count);
     let mut start = span.start;
     for k in 1..count {
-        // The even share, and the quietest hop in the window around it. The window is clamped
-        // to what the pieces still to come can serve: this piece may not pass the longest, and
-        // the stretch left after it may not need more pieces than remain.
+        // The even share, and the pause nearest it. The window is clamped to what the pieces
+        // still to come can serve: this piece may not pass the longest, and the stretch left
+        // after it may not need more pieces than remain.
         let target = span.start + len * k / count;
         let left = span.end.saturating_sub((count - k) * longest);
         let from = target
-            .saturating_sub(window)
+            .saturating_sub(reach)
             .max(start + MIN_CHUNK_SAMPLES)
             .max(left);
         let to = if cut.two_sided {
-            target.saturating_add(window).min(start + longest)
+            target.saturating_add(reach).min(start + longest)
         } else {
             target.min(start + longest)
         };
-        let at = quietest_hop(audio, from, to.max(from))
-            .unwrap_or(from)
-            .min(span.end.saturating_sub(MIN_CHUNK_SAMPLES))
-            .max(start + MIN_CHUNK_SAMPLES);
+        let at = match cut.rule {
+            Rule::Pause => nearest_pause(hops, level, target, from, to.max(from)).or_else(|| {
+                // No pause in reach: the quietest hop of the half second around the share,
+                // which is the rule the tree shipped everywhere.
+                quietest_hop(
+                    hops,
+                    from.max(target.saturating_sub(window)),
+                    to.min(target.saturating_add(window)),
+                )
+            }),
+            Rule::Quietest => quietest_hop(hops, from, to.max(from)),
+        }
+        .unwrap_or(from)
+        .min(span.end.saturating_sub(MIN_CHUNK_SAMPLES))
+        .max(start + MIN_CHUNK_SAMPLES);
         out.push(Span { start, end: at });
         start = at;
     }
@@ -362,27 +590,132 @@ fn divide(cut: Cut, span: Span, audio: &[f32]) -> Vec<Span> {
     out
 }
 
-/// The first hop in `[lo, hi]` with the lowest RMS, on the detector's own
-/// 256-sample grid. `None` when the range holds no whole hop inside `audio`.
-fn quietest_hop(audio: &[f32], lo: usize, hi: usize) -> Option<usize> {
+/// The first hop in `[lo, hi]` with the lowest energy, on the detector's own
+/// 256-sample grid. `None` when the range holds no whole hop inside the input.
+fn quietest_hop(hops: &Hops, lo: usize, hi: usize) -> Option<usize> {
     let mut best: Option<(f64, usize)> = None;
-    let mut at = lo.div_ceil(HOP_SAMPLES) * HOP_SAMPLES;
-    while at <= hi {
-        let Some(hop) = audio.get(at..at + HOP_SAMPLES) else {
-            break;
-        };
-        let rms = (hop
-            .iter()
-            .map(|v| f64::from(*v) * f64::from(*v))
-            .sum::<f64>()
-            / HOP_SAMPLES as f64)
-            .sqrt();
-        if best.is_none_or(|(lowest, _)| rms < lowest) {
-            best = Some((rms, at));
+    let mut hop = lo.div_ceil(HOP_SAMPLES);
+    while hop * HOP_SAMPLES <= hi && hop < hops.rms.len() {
+        if best.is_none_or(|(lowest, _)| hops.rms[hop] < lowest) {
+            best = Some((hops.rms[hop], hop));
         }
-        at += HOP_SAMPLES;
+        hop += 1;
     }
-    best.map(|(_, at)| at)
+    best.map(|(_, hop)| hop * HOP_SAMPLES)
+}
+
+/// One input's cut plan: the detector's mask and the per-hop energy beside it, the speech spans
+/// they mark, and the pieces `cut` divides those spans into. The reading path
+/// ([`CutPlan::with_mask`]), the one-shot path ([`CutPlan::whole`]) and the measurement
+/// ([`cut_quality`]) all plan through here, so the count cannot disagree with the cuts a call
+/// makes.
+struct CutPlan {
+    hops: Hops,
+    spans: Vec<Span>,
+    pieces: Vec<Span>,
+}
+
+impl CutPlan {
+    /// The plan of `audio`, whose mask the caller already has: the reading path overlaps the
+    /// detector with the tagger's windows and brings its own, having lifted a quiet recording
+    /// first ([`condition`]) because the detector's per-hop answer can move with the level;
+    /// `read_whole` reads the caller's audio unchanged and so plans it unchanged.
+    fn with_mask(audio: &[f32], mask: Vec<bool>, cut: Cut) -> Self {
+        let spans = speech_spans(&mask, audio.len());
+        Self::with_spans(audio, mask, spans, cut)
+    }
+
+    /// The plan of `audio` read as one stretch rather than as the detector's spans: the one-shot
+    /// path has no spans to divide (`read_whole`), so its pieces divide the input itself and its
+    /// pause is measured against the whole input's own speech level.
+    fn whole(audio: &[f32], cut: Cut) -> Self {
+        let mask = mask_of(audio);
+        let spans = vec![Span {
+            start: 0,
+            end: audio.len(),
+        }];
+        Self::with_spans(audio, mask, spans, cut)
+    }
+
+    /// The plan of `audio` whose mask and spans the caller has: one pass over the audio for the
+    /// energy, then every span's cuts.
+    fn with_spans(audio: &[f32], mask: Vec<bool>, spans: Vec<Span>, cut: Cut) -> Self {
+        let hops = Hops::of(audio, mask);
+        let pieces = spans
+            .iter()
+            .flat_map(|span| divide(cut, *span, &hops))
+            .collect();
+        CutPlan {
+            hops,
+            spans,
+            pieces,
+        }
+    }
+
+    /// The plan's cut-quality count, [`cut_quality`]'s answer: the cuts, how many land on speech
+    /// ([`Hops::on_speech`], each span measured against its own level), and the longest piece.
+    fn quality(&self) -> CutQuality {
+        let mut on_speech = 0;
+        // The pieces are in span order and each span's lie inside it, so one cursor walks them.
+        let mut at = 0;
+        for span in &self.spans {
+            let level = self.hops.level(*span);
+            // The span's own end is not a cut: the pieces meet there because the detector said
+            // the speech stopped, not because the plan put a boundary there.
+            while at < self.pieces.len() && self.pieces[at].start < span.end {
+                let piece = self.pieces[at];
+                at += 1;
+                if piece.end < span.end && self.hops.on_speech(piece.end, level) {
+                    on_speech += 1;
+                }
+            }
+        }
+        CutQuality {
+            cuts: self.pieces.len() - self.spans.len(),
+            on_speech,
+            longest_samples: self
+                .pieces
+                .iter()
+                .map(|piece| piece.end - piece.start)
+                .max()
+                .unwrap_or(0),
+        }
+    }
+}
+
+/// How far either side of a cut [`Hops::on_speech`] looks for speech (two hops, 32 ms): a cut
+/// inside a pause is further than that from the nearest word, and one in a stop closure is not.
+const CUT_EDGE_HOPS: usize = 2;
+
+/// One input's cut-quality count, and the bound it was counted inside: [`cut_quality`]'s answer.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CutQuality {
+    /// The cuts the plan makes — a piece boundary inside a span, the span's own ends aside.
+    pub cuts: usize,
+    /// How many of them land on speech: [`Hops::on_speech`]'s count.
+    pub on_speech: usize,
+    /// The longest piece the plan leaves, in samples: what [`Cut::longest_piece_samples`]
+    /// bounds.
+    pub longest_samples: usize,
+}
+
+/// One input planned under `cut`, with the cut-quality count beside it — the measurement's
+/// window on the plan, for counting the two rules on one tree and the same audio
+/// (`tests/transcript_accuracy.rs`). `audio` is at [`RATE`], as a call receives it.
+///
+/// The input is conditioned exactly as a call conditions it ([`condition`], the same helper the
+/// reading path runs), because the detector's per-hop answer can move with the level. The cut's
+/// own rule is level-free — a pause is measured against its span's own level — so only a gain
+/// other than one costs the copy.
+///
+/// Hidden from the crate's public documentation: like [`Cut`], it is the measurement's hook.
+#[doc(hidden)]
+#[must_use]
+pub fn cut_quality(audio: &[f32], cut: Cut) -> CutQuality {
+    let mut audio = Cow::Borrowed(audio);
+    condition(&mut audio);
+    CutPlan::with_mask(&audio, mask_of(&audio), cut).quality()
 }
 
 /// The regions that tile `[0, samples)` with no hole and no overlap: one region
@@ -796,8 +1129,8 @@ impl Transcriber {
     }
 
     /// [`Transcriber::transcribe`] under another [`Cut`]: the accuracy measurement
-    /// (`tests/transcript_accuracy.rs`) reads one recording at several aims and window
-    /// shapes and compares the wrong-word counts. Nothing in the product chooses a cut per
+    /// (`tests/transcript_accuracy.rs`) reads one recording at several aims, window shapes and
+    /// cut rules and compares the wrong-word counts. Nothing in the product chooses a cut per
     /// recording; [`Cut::SHIPPED`] is the product's.
     #[doc(hidden)]
     pub fn transcribe_with_cut(
@@ -829,16 +1162,9 @@ impl Transcriber {
             converted = host::resample(audio, sample_rate, RATE);
             Cow::Owned(converted)
         };
-        // Conditioning, once and time-preserving: a quiet recording is lifted by
-        // one gain over the whole input, so every mark the plan finds stays where
-        // it is. Nothing is trimmed and nothing is dropped — a trim would move
-        // every boundary in the file. `prepare_speech` (the tests' harness) is
-        // the single-shot path's conditioning and does drop a loud pre-roll; that
-        // is why this path may not reuse it.
-        let gain = host::speech_gain(&audio16);
-        if gain != 1.0 {
-            audio16.to_mut().iter_mut().for_each(|value| *value *= gain);
-        }
+        // Conditioning, once and time-preserving, before anything reads a level from it: a trim
+        // would move every boundary in the file ([`condition`]).
+        let gain = condition(&mut audio16);
         let audio16: &[f32] = &audio16;
 
         // The tagger's log-mel and its windows, once each, over the whole input: one
@@ -910,13 +1236,12 @@ impl Transcriber {
         let tagger_ms = t_tag.ms();
 
         // Where the speech is, how it is cut, and how the cuts tile the input. The detector
-        // alone decides what is read: every span it marks is cut and sent.
+        // alone decides what is read: every span it marks is cut and sent. The per-hop energy
+        // beside the mask is what tells a cut where a pause is; it is one pass over the input,
+        // and every span's cuts read it.
         let t_plan = report::Stopwatch::start();
-        let chunk_list: Vec<Span> = speech_spans(&mask, audio16.len())
-            .into_iter()
-            .flat_map(|span| divide(cut, span, audio16))
-            .collect();
-        let tiling = tile_indexed(&chunk_list, audio16.len());
+        let plan = CutPlan::with_mask(audio16, mask, cut);
+        let tiling = tile_indexed(&plan.pieces, audio16.len());
         let plan_ms = t_plan.ms();
 
         // The recognition phase split, on stderr when `MAHBOT_PHASE_SPLIT` is set: the
@@ -948,7 +1273,7 @@ impl Transcriber {
             &self.pair,
             &self.decoder,
             audio16,
-            &chunk_list,
+            &plan.pieces,
             self.tail_cap,
             split,
             cut,
@@ -1055,11 +1380,12 @@ impl Transcriber {
 
     /// What a whole input of `samples` at [`RATE`] needs of host memory: `samples` of
     /// f32 audio, the tagger's log-mel over them, and `disk` bytes of file while it is
-    /// read — the three buffers the call holds at once — plus what it runs beside them
-    /// and still holds: the mel's worker stacks and scratch
+    /// read — the whole-input buffers the call holds at once — plus what it runs beside
+    /// them and still holds: the mel's worker stacks and scratch
     /// ([`Tagger::mel_thread_bytes`]), the mask thread's stack and detector when the
-    /// input is long enough to spawn it, and the rotary memo the process keeps
-    /// ([`host::rope_memo_bytes`]).
+    /// input is long enough to spawn it, the rotary memo the process keeps
+    /// ([`host::rope_memo_bytes`]), and the cut plan's per-hop energy and mask, which
+    /// live until the call returns (nine bytes a hop, ~0.9 % of the audio's own bytes).
     ///
     /// `source` is the input's own sample count when it arrives at another rate than
     /// [`RATE`] (and zero when it is already there): a conversion holds the input at its
@@ -1072,11 +1398,14 @@ impl Transcriber {
         } else {
             0
         };
+        // The plan's per-hop energy (`f64`) and the detector's mask (a byte a hop).
+        let plan = (samples / HOP_SAMPLES) as u64 * 9;
         disk.saturating_add(samples as u64 * 4)
             .saturating_add(source as u64 * 4)
             .saturating_add(self.tagger.mel_bytes(frames))
             .saturating_add(self.tagger.mel_thread_bytes(samples))
             .saturating_add(mask)
+            .saturating_add(plan)
             .saturating_add(crate::host::rope_memo_bytes())
     }
 
@@ -1116,8 +1445,8 @@ impl Transcriber {
         };
         anyhow::anyhow!(
             "{name} of {:.0} s ({samples} samples at {RATE} Hz) needs ~{} MiB of host memory — \
-             its audio, its tagger log-mel, and the threads and rotary memo the call runs \
-             beside them{disk}{source} — past the run's {} MiB resident-set ceiling",
+             its audio, its tagger log-mel, and the threads, the cut plan and the rotary memo \
+             the call runs beside them{disk}{source} — past the run's {} MiB resident-set ceiling",
             samples as f64 / f64::from(RATE),
             need / (1024 * 1024),
             self.ceiling / (1024 * 1024),
@@ -1125,12 +1454,19 @@ impl Transcriber {
     }
 }
 
-/// One input read as a whole, with no detector and no tagger: the input cut at
+/// One input read as a whole, with no speech spans and no tagger: the input cut at
 /// [`CUT_SECONDS`] and each piece read on its own prompt, so no pass ever sees a piece longer
 /// than `Cut::longest_piece_samples`. It is the cut and the guards the product runs; what it
-/// does not have is the two front ends — the detector's speech
-/// spans, which is why the pieces divide the input rather than the speech, and the
-/// tagger, which is why no region carries a label.
+/// does not have is the detector's spans, which is why the pieces divide the input rather than
+/// the speech, and the tagger, which is why no region carries a label.
+///
+/// The detector runs, and only for the cut — and only when there is a cut to place: an input no
+/// longer than the aim is one piece. A pause is the detector's mask and the hops' energy together
+/// ([`nearest_pause`]), so the one-shot path cuts audio with the same rule as the reading path
+/// rather than a second notion of where a pause is. The pass costs ~0.26 ms per second of audio,
+/// nothing beside the pieces it reads. The detector reads the input as it came in, where the
+/// reading path lifts a quiet recording first ([`condition`]): the rule is one, and only the
+/// detector's own answer can differ.
 ///
 /// A cut input's words are kept only when the guards stand behind them ([`guard`], and a
 /// walk that ran out of its own budget is not a reading either); a piece they refuse
@@ -1152,16 +1488,21 @@ pub(crate) fn read_whole(
     decoder: &Decoder,
     audio: Vec<f32>,
 ) -> Result<listen::Walk> {
-    let whole = Span {
-        start: 0,
-        end: audio.len(),
-    };
-    let pieces = divide(Cut::SHIPPED, whole, &audio);
-    if pieces.len() == 1 {
+    if audio.len() <= Cut::SHIPPED.aim_samples() {
         return listen::Clip::once(pair, decoder, frames_of(audio.len()))?.run(audio);
     }
+    let plan = CutPlan::whole(&audio, Cut::SHIPPED);
     let cap = listen::tail_group()?.0;
-    Ok(read_pieces(pair, decoder, &audio, &pieces, cap, false, Cut::SHIPPED)?.walk)
+    Ok(read_pieces(
+        pair,
+        decoder,
+        &audio,
+        &plan.pieces,
+        cap,
+        false,
+        Cut::SHIPPED,
+    )?
+    .walk)
 }
 
 /// One call's readings from [`read_pieces`]: the joined walk, each chunk's guarded reading, and
@@ -1884,11 +2225,15 @@ mod tests {
     }
 
     /// Spans walked through [`divide`] one by one: the production path the tests below take,
-    /// with the span's label left out (that is what the call itself carries).
-    fn chunks(spans: Vec<Span>, audio: &[f32]) -> Vec<Span> {
+    /// with the span's label left out (that is what the call itself carries). The mask is the
+    /// caller's, so a test says where the detector hears speech instead of hoping a synthetic
+    /// signal makes `earshot` answer as it would on a voice; an empty mask marks no hop speech,
+    /// which leaves a pause to the energy and the length alone.
+    fn chunks(spans: Vec<Span>, audio: &[f32], mask: &[bool]) -> Vec<Span> {
+        let hops = Hops::of(audio, mask.to_vec());
         spans
             .into_iter()
-            .flat_map(|span| divide(Cut::SHIPPED, span, audio))
+            .flat_map(|span| divide(Cut::SHIPPED, span, &hops))
             .collect()
     }
 
@@ -2041,57 +2386,139 @@ mod tests {
         assert_eq!(spans[0].start, 7 * 256, "a start is the detector's own hop");
     }
 
-    /// A span of three aims is cut into three pieces, each cut landing in the pause
-    /// nearest its even share of the span.
+    /// A pause in `audio`: `hops` quiet hops from `at` snapped to the detector's grid, the
+    /// detector marking none of them speech — and the middle hop of the run it makes, which is
+    /// where a cut belongs. `level` is the span's tone; the run is filled at half the pause floor
+    /// ([`PAUSE_LEVEL`] of `level`), so it is a pause with room to spare and a dip at zero is still
+    /// the quieter of the two.
+    fn pause(audio: &mut [f32], mask: &mut [bool], at: usize, hops: usize, level: f32) -> usize {
+        let start = at / HOP_SAMPLES * HOP_SAMPLES;
+        let quiet = level * PAUSE_LEVEL as f32 / 2.0;
+        audio[start..start + hops * HOP_SAMPLES].fill(quiet);
+        mask[start / HOP_SAMPLES..start / HOP_SAMPLES + hops].fill(false);
+        (start / HOP_SAMPLES + hops / 2) * HOP_SAMPLES
+    }
+
+    /// A dip inside a word is not a boundary, however quiet it is: a stop closure is deeper than
+    /// any gap between words, so a cut that maximises quietness tears a word in half. The cut
+    /// takes the pause nearest its share even when the dip is quieter and nearer.
     #[test]
-    fn a_span_of_three_aims_cuts_into_three_pauses() {
-        const NOTCH: usize = 2_048;
+    fn a_cut_takes_a_pause_over_a_deeper_dip() {
+        const TONE: f32 = 0.1;
+        const DIP: usize = 8 * HOP_SAMPLES;
+        const PAUSE: usize = 20;
         let aim = CUT_SECONDS * RATE as usize;
-        let mut audio = vec![0.1f32; 3 * aim];
+        let mut audio = vec![TONE; 3 * aim];
+        let mut mask = vec![true; audio.len() / HOP_SAMPLES];
+        // A closure at zero amplitude, eight hops either side of the share, and a genuine pause
+        // — quieter than speech, louder than the closure — thirty hops past it.
+        let mut expected = Vec::new();
         for at in [aim, 2 * aim] {
-            for value in &mut audio[at - NOTCH..at + NOTCH] {
-                *value = 0.0;
-            }
+            audio[at - DIP..at + DIP].fill(0.0);
+            expected.push(pause(
+                &mut audio,
+                &mut mask,
+                at + 20 * HOP_SAMPLES,
+                PAUSE,
+                TONE,
+            ));
         }
-        let average = audio.chunks_exact(256).map(rms).sum::<f32>() / (audio.len() / 256) as f32;
-        let span = Span {
-            start: 0,
-            end: audio.len(),
-        };
-        let cuts = chunks(vec![span], &audio);
+        let cuts = chunks(
+            vec![Span {
+                start: 0,
+                end: audio.len(),
+            }],
+            &audio,
+            &mask,
+        );
         assert_eq!(cuts.len(), 3, "three aims are three pieces");
-        assert_eq!(
-            cuts[0].start, 0,
-            "the first piece starts where the span does"
-        );
-        assert_eq!(
-            cuts.last().expect("three pieces").end,
-            audio.len(),
-            "the last piece ends where the span does"
-        );
-        for (i, at) in [aim, 2 * aim].into_iter().enumerate() {
-            let cut = cuts[i].end;
-            assert!(
-                (at - NOTCH..at + NOTCH).contains(&cut),
-                "cut {i} lands in the quiet notch at {at}"
+        for (i, (cut, want)) in cuts.iter().zip(&expected).enumerate() {
+            assert_eq!(
+                cut.end, *want,
+                "cut {i} lands in the middle of the pause at {want}, not in the deeper dip"
             );
             assert!(
-                rms(&audio[cut..cut + 256]) < average,
-                "cut {i} is quieter than the span's average hop"
+                rms(&audio[cut.end..cut.end + HOP_SAMPLES]) < rms(&audio[..HOP_SAMPLES]) / 10.0,
+                "cut {i} is in silence, not in speech"
             );
         }
     }
 
-    /// A cut lands on the quietest hop of its window, either side of its even share of
-    /// the span; every piece stays inside the aim and the cut's allowance, and none is a
-    /// fragment.
+    /// A cut lands in the middle of the pause nearest its even share of the span, on either side
+    /// of the share; every piece stays inside the bound, and none is a fragment.
     #[test]
-    fn a_cut_lands_in_the_quietest_hop_of_its_window() {
+    fn a_cut_lands_in_the_pause_nearest_its_share() {
+        const TONE: f32 = 0.5;
+        const PAUSE: usize = 20;
+        let cut = Cut::SHIPPED;
+        let aim = cut.aim_samples();
+        let span = 5 * aim;
+        let mut audio = vec![TONE; span];
+        let mut mask = vec![true; span / HOP_SAMPLES];
+        // The first pause before its share and the rest after it: the window has to look both
+        // ways to take them all.
+        let mut expected = Vec::new();
+        for k in 1..5 {
+            let share = k * span / 5;
+            let at = if k % 2 == 1 {
+                share - 30 * HOP_SAMPLES
+            } else {
+                share + 6 * HOP_SAMPLES
+            };
+            expected.push(pause(&mut audio, &mut mask, at, PAUSE, TONE));
+        }
+        let cuts = chunks(
+            vec![Span {
+                start: 0,
+                end: audio.len(),
+            }],
+            &audio,
+            &mask,
+        );
+        assert_eq!(cuts.len(), 5, "five aims are five pieces");
+        for (i, (cut, want)) in cuts.iter().zip(&expected).enumerate() {
+            assert_eq!(
+                cut.end, *want,
+                "cut {i} lands in the middle of the pause nearest its share"
+            );
+        }
+        // The window is two-sided: a pause after a share is taken as well as one before it.
+        let shares: Vec<usize> = (1..5).map(|k| k * span / 5).collect();
+        assert!(
+            cuts.iter()
+                .zip(&shares)
+                .any(|(cut, share)| cut.end > *share),
+            "a two-sided cut reaches a pause after its share"
+        );
+        assert!(
+            cuts.iter()
+                .zip(&shares)
+                .any(|(cut, share)| cut.end < *share),
+            "and one before it"
+        );
+        for piece in &cuts {
+            let len = piece.end - piece.start;
+            assert!(
+                len >= MIN_CHUNK_SAMPLES,
+                "no piece is a fragment: {piece:?}"
+            );
+            assert!(
+                len <= cut.longest_piece_samples(),
+                "no piece reaches past the bound: {piece:?}"
+            );
+        }
+    }
+
+    /// With no pause in reach the cut is the rule the tree shipped: the quietest hop of the half
+    /// second around the share. The detector marks every hop speech here, so no run of quiet hops
+    /// can be a pause whatever its length.
+    #[test]
+    fn a_cut_with_no_pause_in_reach_takes_the_quietest_hop() {
         let cut = Cut::SHIPPED;
         let aim = cut.aim_samples();
         let span = 5 * aim;
         // On the detector's own hop grid, the first notch before its share and the rest
-        // after it: the window has to look both ways to take them all.
+        // after it: the fallback window has to look both ways to take them all.
         let notches: Vec<usize> = (1..5)
             .map(|k| {
                 let offset = if k % 2 == 0 { 8 } else { -8 };
@@ -2106,41 +2533,83 @@ mod tests {
                 if notches.contains(&hop) { 0.0 } else { average }
             })
             .collect();
+        let mask = vec![true; span / HOP_SAMPLES];
         let cuts = chunks(
             vec![Span {
                 start: 0,
                 end: audio.len(),
             }],
             &audio,
+            &mask,
         );
         assert_eq!(cuts.len(), 5, "five aims are five pieces");
-        for (cut, notch) in cuts.iter().zip(&notches) {
-            assert!(
-                cut.end.abs_diff(*notch) <= HOP_SAMPLES * 8,
-                "each cut takes the pause inside its own window: {} against {notch}",
-                cut.end
+        for (i, (cut, notch)) in cuts.iter().zip(&notches).enumerate() {
+            assert_eq!(
+                cut.end, *notch,
+                "cut {i} takes the quietest hop of the half second around its share"
             );
         }
-        // The window is two-sided: the notches after a share are taken as well as the
-        // ones before it, which is the whole difference from the one-sided arm below.
-        let shares: Vec<usize> = (1..5).map(|k| k * span / 5).collect();
-        assert!(
-            cuts.iter()
-                .zip(&shares)
-                .any(|(cut, share)| cut.end > *share),
-            "a two-sided cut reaches a pause after its share"
+    }
+
+    /// A pause further away than the reach is not taken: the cut falls back to the half second
+    /// around its share, which is what keeps the search from wandering to the far end of a span.
+    #[test]
+    fn a_pause_out_of_reach_is_not_taken() {
+        const TONE: f32 = 0.5;
+        let cut = Cut::SHIPPED;
+        let aim = cut.aim_samples();
+        let mut audio = vec![TONE; 2 * aim];
+        let mut mask = vec![true; audio.len() / HOP_SAMPLES];
+        // A dip inside the half second, and a pause two seconds past the share — past the
+        // 1.5 s reach and inside the bound.
+        let share = aim;
+        let dip = (share + 4 * HOP_SAMPLES) / HOP_SAMPLES * HOP_SAMPLES;
+        audio[dip..dip + HOP_SAMPLES].fill(0.0);
+        pause(&mut audio, &mut mask, share + 2 * RATE as usize, 20, TONE);
+        let cuts = chunks(
+            vec![Span {
+                start: 0,
+                end: audio.len(),
+            }],
+            &audio,
+            &mask,
         );
-        for piece in &cuts {
-            let len = piece.end - piece.start;
-            assert!(
-                len >= MIN_CHUNK_SAMPLES,
-                "no piece is a fragment: {piece:?}"
-            );
-            assert!(
-                len <= cut.longest_piece_samples(),
-                "no piece reaches past the aim and the cut's allowance: {piece:?}"
-            );
-        }
+        assert_eq!(cuts.len(), 2, "two aims are two pieces");
+        assert_eq!(
+            cuts[0].end, dip,
+            "the cut takes the dip in its half second, not the pause out of reach"
+        );
+    }
+
+    /// The cut-quality count sees a word torn in half and does not see a cut in a pause: a span
+    /// whose only quiet hop is a closure inside a word is cut there by the fallback and counted,
+    /// while the same span with a genuine pause is cut in the pause and not counted.
+    #[test]
+    fn a_cut_on_speech_is_counted_and_a_cut_in_a_pause_is_not() {
+        const TONE: f32 = 0.5;
+        let aim = Cut::SHIPPED.aim_samples();
+        let share = aim / HOP_SAMPLES * HOP_SAMPLES;
+        // No pause anywhere: the detector marks every hop speech and the only quiet hop is a
+        // closure — quieter than the tone, far above a pause — so the cut lands on speech.
+        let mut audio = vec![TONE; 2 * aim];
+        let mask = vec![true; audio.len() / HOP_SAMPLES];
+        audio[share - 2 * HOP_SAMPLES..share + 2 * HOP_SAMPLES].fill(TONE / 4.0);
+        let quality = CutPlan::with_mask(&audio, mask, Cut::SHIPPED).quality();
+        assert_eq!(quality.cuts, 1, "two aims are one cut");
+        assert_eq!(
+            quality.on_speech, 1,
+            "a cut in a closure is a cut on speech"
+        );
+
+        // A genuine pause at the share is a boundary the count does not see as speech.
+        let mut audio = vec![TONE; 2 * aim];
+        let mut mask = vec![true; audio.len() / HOP_SAMPLES];
+        let at = pause(&mut audio, &mut mask, share, 20, TONE);
+        let plan = CutPlan::with_mask(&audio, mask, Cut::SHIPPED);
+        let quality = plan.quality();
+        assert_eq!(quality.cuts, 1);
+        assert_eq!(plan.pieces[0].end, at, "the cut is the pause's middle");
+        assert_eq!(quality.on_speech, 0, "a cut in a pause is not on speech");
     }
 
     #[test]
@@ -2151,7 +2620,7 @@ mod tests {
             end: CUT_SECONDS * RATE as usize,
         };
         assert_eq!(
-            chunks(vec![exact], &audio),
+            chunks(vec![exact], &audio, &[]),
             vec![exact],
             "exactly one pass is left alone"
         );
@@ -2160,7 +2629,7 @@ mod tests {
             end: 1_000 + CUT_SECONDS * RATE as usize,
         };
         assert_eq!(
-            chunks(vec![shorter], &audio),
+            chunks(vec![shorter], &audio, &[]),
             vec![shorter],
             "a span under the limit is left alone"
         );
@@ -2177,7 +2646,7 @@ mod tests {
             start: 0,
             end: aim + MIN_CHUNK_SAMPLES,
         };
-        let pieces = chunks(vec![over], &audio);
+        let pieces = chunks(vec![over], &audio, &[]);
         assert_eq!(
             pieces.len(),
             2,
@@ -2193,8 +2662,11 @@ mod tests {
     }
 
     /// No span length leaves a piece past the bound, the tail included: a cut clamps the piece
-    /// it ends but the stretch after it is the one an early quiet hop lengthens, and a piece
-    /// past the bound needs a rung the ladder does not have.
+    /// it ends but the stretch after it is the one an early pause lengthens, and a piece past the
+    /// bound needs a rung the ladder does not have. The mask marks a twenty-hop pause every forty
+    /// hops, so every share has a pause middle within twenty hops of it: this sweeps the bound
+    /// with a pause close at hand, and the reach's own edge — a pause just past it — is
+    /// [`a_pause_out_of_reach_is_not_taken`]'s.
     #[test]
     fn no_division_leaves_a_piece_past_the_bound() {
         let cut = Cut::SHIPPED;
@@ -2206,10 +2678,17 @@ mod tests {
         for (index, hop) in audio.chunks_mut(HOP_SAMPLES).enumerate() {
             hop.fill(0.15 + 0.8 * ((index * 37 % 11) as f32 / 10.0));
         }
+        let mut mask = vec![true; audio.len() / HOP_SAMPLES];
+        for at in (30..mask.len()).step_by(40) {
+            let level = audio[at * HOP_SAMPLES];
+            let quiet = level * PAUSE_LEVEL as f32 / 2.0;
+            audio[at * HOP_SAMPLES..(at + 20) * HOP_SAMPLES].fill(quiet);
+            mask[at..at + 20].fill(false);
+        }
         for tenth in 1..=610 {
             let len = audio.len() * tenth / 610;
             let span = Span { start: 0, end: len };
-            let pieces = divide(cut, span, &audio[..len]);
+            let pieces = divide(cut, span, &Hops::of(&audio[..len], mask.clone()));
             let mut at = 0;
             for piece in &pieces {
                 assert_eq!(piece.start, at, "a {len}-sample span's pieces tile it");
@@ -2238,8 +2717,8 @@ mod tests {
         }
     }
 
-    /// The one-sided arm searches only backwards — the half second before its share — so a
-    /// span of nearly two aims is two pieces and its cut stays at or before the share.
+    /// The one-sided arm searches only backwards — the reach before its share — so a span of
+    /// nearly two aims is two pieces and its cut stays at or before the share.
     #[test]
     fn a_one_sided_cut_never_reaches_past_its_share() {
         let cut = Cut::at(CUT_SECONDS, false);
@@ -2251,7 +2730,7 @@ mod tests {
                 start: 0,
                 end: audio.len(),
             },
-            &audio,
+            &Hops::of(&audio, Vec::new()),
         );
         assert_eq!(cuts.len(), 2, "a span of nearly two aims is two pieces");
         assert!(
@@ -2358,7 +2837,7 @@ mod tests {
             let mask: Vec<bool> = (0..samples.div_ceil(256))
                 .map(|_| rng.random_ratio(9, 10))
                 .collect();
-            let cuts = chunks(speech_spans(&mask, samples), &audio);
+            let cuts = chunks(speech_spans(&mask, samples), &audio, &mask);
             assert!(
                 cuts.iter().all(|c| c.start < c.end && c.end <= samples),
                 "case {case}: every chunk lies inside the input with a positive length"
@@ -2692,20 +3171,20 @@ mod tests {
             "a chunk past the ladder is refused, not truncated"
         );
         // And no cut can leave one: with a span far longer than the aim, every piece is
-        // inside the aim plus the cut's window either side, which the top rung covers.
+        // inside the bound the cut holds a piece to, which the top rung covers.
         let aim = CUT_SECONDS * RATE as usize;
         let audio = vec![0.5f32; 4 * aim + 1_234];
         let span = Span {
             start: 0,
             end: audio.len(),
         };
-        let pieces = divide(Cut::SHIPPED, span, &audio);
+        let pieces = divide(Cut::SHIPPED, span, &Hops::of(&audio, Vec::new()));
         assert_eq!(pieces.len(), 5, "four aims and a remainder are five pieces");
         for piece in &pieces {
             let frames = frames_of(piece.end - piece.start);
             assert!(
                 piece.end - piece.start <= Cut::SHIPPED.longest_piece_samples(),
-                "a piece is inside the aim plus the cut's window either side"
+                "a piece is inside the bound the cut holds it to"
             );
             assert!(
                 frames <= FRAME_RUNGS[FRAME_RUNGS.len() - 1],
