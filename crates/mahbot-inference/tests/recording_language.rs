@@ -12,10 +12,9 @@
 //! ([`mahbot_inference::transcribe`]); this is the bar it is held to: the recording's own
 //! speech carries no text in another script.
 //!
-//! The window read here starts past the LibriVox disclaimer that opens `ru-a1` and `ru-a2`,
-//! whose only Latin content is a site name, so the bar judges speech and never an address. What a
-//! piece length costs was measured on the whole recordings, where the disclaimer is read too, and
-//! [`mahbot_inference::transcribe::CUT_SECONDS`]' table carries the count.
+//! The window read here starts past the LibriVox disclaimer that opens `ru-a1`, whose only Latin
+//! content is a site name, so the bar judges speech and never an address; what a piece length
+//! costs is in [`mahbot_inference::transcribe::CUT_SECONDS`]' table.
 //!
 //! The routine round reads one recording — [`ROUTINE_RECORDING`]'s [`WINDOW_SECONDS`]-long
 //! window, the one the rule's case was first seen on. The whole pinned set is
@@ -35,6 +34,8 @@
 //! without it produced. The rule's logic itself is unit-tested in `transcribe` (the vote, the
 //! strays and the hold).
 //!
+//! Both recordings are required: one that is missing fails the check rather than shrinking it.
+//!
 //! Nothing is compared against an expected text: the bar is the script of what came back, so
 //! it holds for any recording in any language the model supports and is not tuned to what
 //! any recording says.
@@ -49,19 +50,13 @@ use mahbot_inference::paths;
 use mahbot_inference::transcribe::{RATE, Transcriber};
 
 /// The recordings, in the order they are read: name, byte size and SHA-256. Each is mono
-/// 16 kHz PCM s16le — `ru-a1` and `ru-a2` read literary prose in two voices (from LibriVox,
-/// whose Russian disclaimer opens the recording), `ru-a3` is one voice reading a modern
-/// Russian essay aloud.
-const RECORDINGS: [(&str, u64, &str); 3] = [
+/// 16 kHz PCM s16le — `ru-a1` reads literary prose (from LibriVox, whose Russian disclaimer
+/// opens the recording), `ru-a3` is one voice reading a modern Russian essay aloud.
+const RECORDINGS: [(&str, u64, &str); 2] = [
     (
         "ru-a1.wav",
         6_400_296,
         "57675594c05d17e10ef9cf76b378f2faa6b4cfd269bab7ef14231a133c6ea15b",
-    ),
-    (
-        "ru-a2.wav",
-        6_400_268,
-        "7a13cc450b8ee1daf5f5b3e8dae68b65ed5481013d0d66786982f2dbe72c6c8d",
     ),
     (
         "ru-a3.wav",
@@ -70,8 +65,8 @@ const RECORDINGS: [(&str, u64, &str); 3] = [
     ),
 ];
 
-/// The window start both arms read: 100 s in — past the LibriVox disclaimer and over the stretch
-/// the rule's case was first seen on.
+/// The window start both arms read: 100 s in — past the LibriVox disclaimer of `ru-a1` and over
+/// the stretch the rule's case was first seen on.
 const WINDOW_START_SECONDS: usize = 100;
 
 /// The routine test's window length: 30 s. The whole recording would spend most of a routine
@@ -84,8 +79,7 @@ const WINDOW_SECONDS: usize = 30;
 const FULL_WINDOW_SECONDS: usize = 40;
 
 /// The recording the routine test reads: `ru-a1`, the one whose window the rule's case was
-/// first seen on.
-/// The other two are read by [`every_pinned_recording_comes_back_in_cyrillic`].
+/// first seen on. The other is read by [`every_pinned_recording_comes_back_in_cyrillic`].
 const ROUTINE_RECORDING: usize = 0;
 
 /// The scripts the bar distinguishes. The bar is "the largest share of a region's letters is
@@ -316,15 +310,6 @@ fn a_russian_recording_comes_back_in_cyrillic() {
     if support::pair_paths(Role::Recognition, &[CED_MODEL]).is_none() {
         return;
     }
-    let (name, ..) = RECORDINGS[ROUTINE_RECORDING];
-    let path = paths::asr_samples().join(name);
-    if !path.is_file() {
-        eprintln!(
-            "skip: {} — a recording's language was not checked",
-            path.display()
-        );
-        return;
-    }
     let mut transcriber = Transcriber::open_product(support::ceiling_mib())
         .unwrap_or_else(|error| panic!("the product's open: {error:#}"));
     let reading = read_recording(
@@ -350,20 +335,6 @@ fn every_pinned_recording_comes_back_in_cyrillic() {
     if support::pair_paths(Role::Recognition, &[CED_MODEL]).is_none() {
         return;
     }
-    let dir = paths::asr_samples();
-    let absent: Vec<String> = RECORDINGS
-        .iter()
-        .map(|(name, ..)| dir.join(name))
-        .filter(|path| !path.is_file())
-        .map(|path| path.display().to_string())
-        .collect();
-    if !absent.is_empty() {
-        eprintln!(
-            "skip: {} — a recording's language was not checked",
-            absent.join(", ")
-        );
-        return;
-    }
     let mut transcriber = Transcriber::open_product(support::ceiling_mib())
         .unwrap_or_else(|error| panic!("the product's open: {error:#}"));
     let mut failures = Vec::new();
@@ -386,12 +357,17 @@ fn alone() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// A recording is pinned by its size and its bytes before it is read: a file that is not the
-/// pinned one is a broken installation, not material that is absent, and it fails naming both
-/// figures rather than reading whatever is there.
+/// A recording is pinned by its size and its bytes before it is read, and it is required: the
+/// check runs on this machine's installed material, so a file that is absent fails rather than
+/// shrinking the check, and a file that is not the pinned one fails naming both figures.
 fn verify(path: &Path, bytes: u64, sha256: &str) {
     use sha2::{Digest as _, Sha256};
-    let data = std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let data = std::fs::read(path).unwrap_or_else(|error| {
+        panic!(
+            "the pinned recording {} is required: {error}",
+            path.display()
+        )
+    });
     assert_eq!(
         data.len() as u64,
         bytes,

@@ -25,6 +25,19 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Changed
 
+- **The accuracy measurement covers realistic recordings only.** The nineteenth-century literary
+  reading has left it: its recording and its reference text are deleted from the models root, its
+  manifest entry and its pinned reading are gone, and its column is out of `CUT_SECONDS`' table.
+  What is left is 143 clips and 1,150 reference words, the longest recording under fifteen
+  seconds — a short-utterance measurement, and a quarter of the reference text went with the
+  reading. The removed one carried the pause rule's only positive wrong-word result; on what
+  remains the count is a wash (voice messages 111 → 113, far field 140 → 139), so the rule rests
+  on where the cuts land — the 318 s recording's cuts on speech halve — and on the piece lengths
+  that row leaves, and `transcribe::divide` says so. The recording-language check reads the two
+  recordings that remain and fails, rather than skipping, when one is missing; the short-input
+  check reads the shortest installed clip; and `MAHBOT_ACCURACY_SOURCES` naming a source this
+  machine does not have fails instead of measuring nothing.
+
 - **A recording is read at one level, and the recogniser and the detector each at their own.**
   The conditioning lifted only a recording quieter than a tenth of full scale, to 0.7, and both
   engines read at whatever level that left — but the recogniser's log-mel moves with the level
@@ -36,8 +49,8 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   the 318 s row — and, at the detector's gain, some non-speech that used to read as silence now
   runs the recogniser; `TRANSCRIPTION-CORPUS.md` shows it directly, two noise clips moving from
   0.002 to 0.010 and 0.076 s per audio s with their resting GPU from 151 MiB to 1.6–1.7 GiB. It
-  buys a fifth fewer wrong words on the far field (171 → 139 of 424), with the clean reading and
-  the voice-message set down with it;
+  buys a fifth fewer wrong words on the far field (171 → 139 of 424), with the voice-message set
+  down with it;
   `CUT_SECONDS`' table, `divide`'s counts, `STAND.md` and `TRANSCRIPTION-CORPUS.md` are
   re-measured. The detector is shared with the wake path only through `vad::is_speech`, whose
   clamp and threshold are unchanged, and the wake path's own level is untouched.

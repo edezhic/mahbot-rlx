@@ -8,8 +8,8 @@
 //! Every other pin in this crate holds the model's output to itself, or to a reading the tree
 //! pins as the recogniser said it (`product_checks::LONG_READINGS`). This one compares a
 //! reading with what was said, at word level, across a set of sources. Its number is what
-//! chooses [`transcribe::CUT_SECONDS`], the cut's window shape and the rule that places a cut;
-//! it is a measurement, not a gate.
+//! chooses [`transcribe::CUT_SECONDS`] and the cut's window shape, and its cut-quality count is
+//! what the rule that places a cut rests on; it is a measurement, not a gate.
 //!
 //! # The count
 //!
@@ -28,10 +28,6 @@
 //! as well: a wrong-word count taken on an unpinned model is not reproducible. Each source
 //! states its terms in the manifest. The sources:
 //!
-//! * `control` — the LibriVox reading of Turgenev's «Дворянское гнездо», chapter I, against
-//!   the published chapter (public domain). The recording opens with the LibriVox
-//!   disclaimer, so the manifest cuts it off by time and names the chapter span the rest
-//!   reads, with its first and last words.
 //! * `common-voice` — Mozilla Common Voice Russian validated clips (CC0), recorded by many
 //!   speakers on their own devices. The "voice message" reality: short, noisy, varied.
 //! * `farfield` — SberDevices Golos, farfield domain (CC BY 4.0): spontaneous speech
@@ -46,10 +42,10 @@
 //!   manifest lists it as unavailable.
 //!
 //! A source that cannot be measured prints why and is left out; the others still run. The
-//! count is reported per source and never pooled: a change that helps clean prose and hurts a
-//! noisy conversation is the answer, and it is visible only this way. The realistic half of the
-//! set is carried by the many-speaker clips and the far-field set, and the long-form half by
-//! the control alone.
+//! count is reported per source and never pooled: a change that helps one kind of clip and
+//! hurts another is the answer, and it is visible only this way. Every measured recording is a
+//! short utterance — the longest is under fifteen seconds — so the count speaks for
+//! short-utterance recognition and says nothing about a long reading.
 //!
 //! # The sweep
 //!
@@ -104,8 +100,8 @@ mod support;
 
 /// The manifest, pinned by size and SHA-256. Every audio file and reference text it names
 /// is pinned the same way inside it.
-const MANIFEST_BYTES: u64 = 55_848;
-const MANIFEST_SHA256: &str = "eab6dc290fd7d51f48468fa58adbbf2bc684ff3279b08db8c5bc7a285a8e72c1";
+const MANIFEST_BYTES: u64 = 54_881;
+const MANIFEST_SHA256: &str = "f7611b1eec7032095b86efb0e84f07615cbe0c8475a7574af529c24218b57c52";
 
 /// The aims the sweep reads, in seconds, and the window shapes it reads them with: one
 /// second at a time down from the aim the tree shipped, so no length is skipped.
@@ -153,8 +149,8 @@ impl Pinned {
 /// One recording of a source and the reference span of its text.
 struct Entry {
     audio: Pinned,
-    /// Seconds of the recording before the reference span begins — the LibriVox
-    /// disclaimer, cut off by time rather than matched word by word.
+    /// Seconds of the recording before the reference span begins, cut off by time rather than
+    /// matched word by word.
     skip_seconds: f64,
     /// The reference words: the whole text, or the span `[start, end)` of it.
     reference: Vec<String>,
@@ -325,15 +321,33 @@ fn sources(root: &Path, value: &serde_json::Value) -> Vec<Source> {
     out
 }
 
-/// The installed sources `MAHBOT_ACCURACY_SOURCES` names, and every one when it does not.
+/// The installed sources `MAHBOT_ACCURACY_SOURCES` names, and every one when it does not. A name
+/// that is not among them fails: a filter that matched nothing would run the measurement over no
+/// material and report success.
 fn selected(installed: Vec<Source>) -> Vec<Source> {
-    match std::env::var("MAHBOT_ACCURACY_SOURCES") {
-        Ok(only) => installed
-            .into_iter()
-            .filter(|source| only.split(',').any(|name| name.trim() == source.name))
-            .collect(),
-        Err(_) => installed,
+    let Ok(only) = std::env::var("MAHBOT_ACCURACY_SOURCES") else {
+        return installed;
+    };
+    let named: Vec<&str> = only
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    let known: Vec<&str> = installed
+        .iter()
+        .map(|source| source.name.as_str())
+        .collect();
+    for name in &named {
+        assert!(
+            known.contains(name),
+            "`{name}` is not an installed accuracy source; this machine has: {}",
+            known.join(", ")
+        );
     }
+    installed
+        .into_iter()
+        .filter(|source| named.contains(&source.name.as_str()))
+        .collect()
 }
 
 /// One entry read at one arm: its reading, the regions it returned, how many were read,
@@ -556,7 +570,7 @@ fn covered(intervals: &[(usize, usize)], start: usize, end: usize) -> bool {
     at >= end
 }
 
-/// **Every pinned recording keeps being transcribed.** The three `asr-samples` recordings
+/// **Every pinned recording keeps being transcribed.** The two `asr-samples` recordings
 /// through the product at the aim the tree shipped (7 s, one-sided) and at [`Cut::SHIPPED`]: the
 /// recording still comes back with words, the read-region count does not fall, and no stretch of
 /// it that the 7 s arm read comes back unread — a piece that used to be answered with text is not
@@ -655,10 +669,11 @@ fn pinned_recordings_keep_their_readings() {
     assert!(measured > 0, "no pinned recording is installed");
 }
 
-/// **An input shorter than the aim still returns its text.** The acceptance surface for a
-/// short input: a two-second slice of the control's speech is one piece, shorter than the aim,
-/// so the placeholder rule does not judge it ([`transcribe::FILLER_WORDS`]) and it must come
-/// back with words. The rule's threshold is covered where it is cheap — `transcribe`'s
+/// **An input shorter than the aim still returns its text.** The acceptance surface for a short
+/// input: the installed clip with the least audio is read whole — `MAHBOT_ACCURACY_SOURCES` does
+/// not narrow it, that filter is the sweep's and the account's — and every piece of it is shorter
+/// than the aim, so the placeholder rule does not judge it ([`transcribe::FILLER_WORDS`]) and it
+/// must come back with words. The rule's threshold is covered where it is cheap — `transcribe`'s
 /// `a_generic_word_over_seconds_of_audio_is_refused` reads a full piece and the longest one a
 /// cut can leave.
 #[test]
@@ -672,36 +687,45 @@ fn a_short_input_is_still_read() {
     if model_installed(&root, &value).is_none() {
         return;
     }
-    let Some(entry) = sources(&root, &value)
-        .into_iter()
-        .find(|source| source.name == "control")
-        .and_then(|source| source.entries.into_iter().next())
+    let installed = sources(&root, &value);
+    let aim = transcribe::CUT_SECONDS * transcribe::RATE as usize;
+    // The least audio to read: the pinned byte count is the file's — two bytes to a sample of
+    // this material — less the lead-in `load` starts at.
+    let Some(entry) = installed
+        .iter()
+        .flat_map(|source| &source.entries)
+        .min_by_key(|entry| {
+            let lead_in = (entry.skip_seconds * f64::from(transcribe::RATE)).round() as u64;
+            entry.audio.bytes.saturating_sub(2 * lead_in)
+        })
     else {
-        eprintln!("skip: the control source has no installed recording");
-        return;
+        panic!("no accuracy source is installed, so no short input was read");
     };
+    let clip = entry.audio.path.display();
+    let audio = load(entry);
+    assert!(
+        audio.len() < aim,
+        "{clip}: the shortest installed clip is {:.1} s, not shorter than the {}-second aim",
+        audio.len() as f64 / f64::from(transcribe::RATE),
+        transcribe::CUT_SECONDS
+    );
     let mut transcriber =
         Transcriber::open_product(support::ceiling_mib()).expect("the product's transcriber opens");
-    let offset = ((entry.skip_seconds + 5.0) * f64::from(transcribe::RATE)).round() as usize;
-    let audio = host::wav_mono_16k(
-        &entry.audio.path.display().to_string(),
-        offset,
-        2 * transcribe::RATE as usize,
-    )
-    .expect("two seconds of the control read");
     let out = transcriber
         .transcribe(&audio, transcribe::RATE)
-        .expect("a two-second input is transcribed");
+        .expect("a short input is transcribed");
     let heard = heard_words(&out);
     println!(
-        "two seconds: {} regions, {} read, text={:?}",
+        "short input {clip} {:.1} s: {} regions, {} read, text={:?}",
+        out.duration_s(),
         out.regions.len(),
         out.regions.iter().filter(|region| region.read).count(),
         heard.join(" "),
     );
     assert!(
         !heard.is_empty(),
-        "a two-second input shorter than the {}-second aim came back with no text",
+        "{clip}: a {:.1} s input shorter than the {}-second aim came back with no text",
+        out.duration_s(),
         transcribe::CUT_SECONDS
     );
 }

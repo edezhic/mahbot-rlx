@@ -79,7 +79,7 @@ pub const HANGOVER_HOPS: usize = 25;
 pub const FRAME_RUNGS: [usize; 6] = [128, 256, 384, 512, 640, 768];
 /// The length every cut aims at, in seconds: a stretch of speech longer than it is divided into
 /// the **fewest equal pieces whose even share respects it**, so pieces are typically shorter than
-/// the aim — the shipped row's medians are 0.58–0.82 of it — and a cut moves a share by up to
+/// the aim — the shipped row's medians are 0.58–0.68 of it — and a cut moves a share by up to
 /// [`PAUSE_REACH_HOPS`] each way, so a piece can run past the aim, up to the bound
 /// `Cut::longest_piece_samples` holds it to (6.02 s at a 5 s aim) and no further. That is why
 /// the accuracy measurement reports the median piece beside every arm, per source: the aim
@@ -91,22 +91,22 @@ pub const FRAME_RUNGS: [usize; 6] = [128, 256, 384, 512, 640, 768];
 /// shipped cut first. Each cell is that source's **median piece** and its wrong-word count; the
 /// counts are per source and never pooled:
 ///
-/// | arm | control (367 words) | voice messages (726) | far field (424) |
-/// |---|---|---|---|
-/// | 7 s, one-sided | 6.1 s · 67 | 4.1 s · 127 | 3.0 s · 149 |
-/// | 7 s, two-sided | 6.0 s · 62 | 4.2 s · 114 | 3.0 s · 149 |
-/// | 6 s, one-sided | 5.2 s · 69 | 3.6 s · 132 | 3.0 s · 151 |
-/// | 6 s, two-sided | 5.2 s · 71 | 3.6 s · 118 | 3.0 s · 145 |
-/// | 5 s, one-sided | 4.2 s · 59 | 3.4 s · 123 | 2.9 s · 150 |
-/// | **5 s, two-sided (shipped)** | **4.1 s · 46** | **3.4 s · 113** | **2.9 s · 139** |
-/// | 4 s, one-sided | 3.7 s · 43 | 2.9 s · 125 | 2.6 s · 151 |
-/// | 4 s, two-sided | 3.7 s · 42 | 2.9 s · 130 | 2.7 s · 132 |
-/// | 3 s, one-sided | 2.8 s · 64 | 2.3 s · 130 | 2.2 s · 141 |
-/// | 3 s, two-sided | 2.7 s · 54 | 2.4 s · 144 | 2.3 s · 127 |
-/// | 2 s, one-sided | 1.8 s · 72 | 1.7 s · 176 | 1.5 s · 168 |
-/// | 2 s, two-sided | 1.9 s · 63 | 1.8 s · 156 | 1.7 s · 144 |
-/// | 1 s, one-sided | 0.9 s · 164 | 0.8 s · 372 | 0.8 s · 264 |
-/// | 1 s, two-sided | 0.9 s · 122 | 1.0 s · 324 | 1.0 s · 219 |
+/// | arm | voice messages (726) | far field (424) |
+/// |---|---|---|
+/// | 7 s, one-sided | 4.1 s · 127 | 3.0 s · 149 |
+/// | 7 s, two-sided | 4.2 s · 114 | 3.0 s · 149 |
+/// | 6 s, one-sided | 3.6 s · 132 | 3.0 s · 151 |
+/// | 6 s, two-sided | 3.6 s · 118 | 3.0 s · 145 |
+/// | 5 s, one-sided | 3.4 s · 123 | 2.9 s · 150 |
+/// | **5 s, two-sided (shipped)** | **3.4 s · 113** | **2.9 s · 139** |
+/// | 4 s, one-sided | 2.9 s · 125 | 2.6 s · 151 |
+/// | 4 s, two-sided | 2.9 s · 130 | 2.7 s · 132 |
+/// | 3 s, one-sided | 2.3 s · 130 | 2.2 s · 141 |
+/// | 3 s, two-sided | 2.4 s · 144 | 2.3 s · 127 |
+/// | 2 s, one-sided | 1.7 s · 176 | 1.5 s · 168 |
+/// | 2 s, two-sided | 1.8 s · 156 | 1.7 s · 144 |
+/// | 1 s, one-sided | 0.8 s · 372 | 0.8 s · 264 |
+/// | 1 s, two-sided | 1.0 s · 324 | 1.0 s · 219 |
 ///
 /// Every median is at or below its aim, which is what the aim bounding the share means (the
 /// 1 s arm's voice-message cell prints 1.0 s because the median rounds up to it). The far
@@ -116,13 +116,12 @@ pub const FRAME_RUNGS: [usize; 6] = [128, 256, 384, 512, 640, 768];
 /// the clip's speech rather than the clip; from 4 s down the aim cuts more of them, and the
 /// two-sided cut's median falls from 2.7 s at 4 s to 1.0 s at 1 s.
 ///
-/// Inside the band the sources disagree: the control reads best at 4 s (42, against 46 at 5 s)
-/// and the voice-message set at 5 s (113, against 130 at 4 s), while the far field keeps falling
-/// to 3 s (127, against 132 at 4 s and 139 at 5 s) — below the band, where the voice-message set
-/// is 31 words worse (144 against 113). The shipped value is the voice-message set's best length
-/// — the realistic material the product is for — so the band's other end costs that set 17 words
-/// and buys the control 4. The band is the product's bound, not a measured optimum, and what it
-/// costs is stated rather than hidden.
+/// Inside the band the sources disagree: the voice-message set reads best at 5 s (113, against
+/// 130 at 4 s), while the far field keeps falling to 3 s (127, against 132 at 4 s and 139 at
+/// 5 s) — below the band, where the voice-message set is 31 words worse (144 against 113). The
+/// shipped value is the voice-message set's best length — the realistic material the product is
+/// for — so the band's other end costs that set 17 words. The band is the product's bound, not a
+/// measured optimum, and what it costs is stated rather than hidden.
 ///
 /// **The table is measured under the pause rule** (`divide`), and the rule the tree shipped
 /// before it — the quietest hop in the half second — runs beside it at the shipped aim;
@@ -166,9 +165,9 @@ pub const PAUSE_LEVEL: f64 = 0.1;
 /// either side (still inside `Cut::longest_piece_samples`).
 ///
 /// The shape is chosen by the same measurement the aim is: [`CUT_SECONDS`]' table carries both
-/// shapes at every aim. Two-sided is better on every source at 5 s and better or level on the far
-/// field at every aim. It is worse on the voice-message set at 4 s (125 → 130) and 3 s (130 →
-/// 144), and on the control at 6 s (69 → 71); on the control it is better at every other aim.
+/// shapes at every aim. Two-sided is better on every measured source at 5 s and better or level
+/// on the far field at every aim. It is worse on the voice-message set at 4 s (125 → 130) and
+/// 3 s (130 → 144).
 pub const CUT_TWO_SIDED: bool = true;
 
 /// The cut and the text guards one recognition call runs.
@@ -480,8 +479,7 @@ impl Hops {
 /// out a stop closure inside a word (30–80 ms, and deeper than any gap between words); the energy
 /// is what rules out speech that is merely quiet; and the mask is what keeps a stretch the
 /// detector hears as speech — a low voiced passage, the hangover after a word — from being read
-/// as silence. Dropping the mask alone moves several of the measured sources' cuts back onto
-/// speech.
+/// as silence. Dropping the mask alone moves the measured clips' cuts back onto speech.
 ///
 /// The hop `nearest_pause` returns is the run's **middle**, the hop furthest from speech on both
 /// sides, so a piece boundary in a pause loses neither the word before it nor the one after. A run
@@ -531,22 +529,22 @@ fn nearest_pause(hops: &Hops, level: f64, target: usize, lo: usize, hi: usize) -
 ///
 /// | source | quietest hop | pause |
 /// |---|---|---|
-/// | the control reading (28 cuts) | 11 | 6 |
 /// | the stand's 318 s recording (51) | 16 | 8 |
 /// | the voice-message clips (34) | 23 | 23 |
 /// | the far-field clips (7) | 6 | 5 |
 ///
-/// The clean reading and the long recording are what this moves; the voice-message set holds
-/// few clean pauses to find — the detector's own threefold gain marks its pauses as speech often
-/// enough that the fallback finds every cut — and the far-field set is barely cut at all,
-/// so its seven cuts are a regression guard that constrains almost nothing.
+/// The long recording is what this moves; the voice-message set holds few clean pauses to find —
+/// the detector's own threefold gain marks its pauses as speech often enough that the fallback
+/// finds every cut — and the far-field set is barely cut at all, so its seven cuts are a
+/// regression guard that constrains almost nothing.
 ///
 /// **The product's measure is the wrong words**, and [`CUT_SECONDS`]' table is where they are
-/// counted per source. At the shipped configuration, under the two rules on the same audio: the
-/// control reading 52 → 46, the voice-message clips 111 → 113, the far-field clips 140 → 139.
-/// The clean reading falls by six words of 367, the realistic set costs two of 726, and the far
-/// field falls by one of 424 — the pause rule is a gain in wrong words on the reading and the far
-/// field, and costs the realistic set two.
+/// counted per source. At the shipped configuration, under the two rules on the same audio, they
+/// are a wash: the voice-message clips 111 → 113 (two more of 726) and the far-field clips 140 →
+/// 139 (one fewer of 424) — the measured clips are barely cut, so their count cannot choose
+/// between the rules. What the rule rests on is where the cuts land: the table above, and its
+/// long-recording row in particular, where the cuts on speech halve (16 → 8), together with the
+/// piece lengths that row leaves (**What the rule costs**, below).
 ///
 /// The aim is **the most a share may be, not the length a piece is**: a cut moves the share by up
 /// to the reach, so a piece lands shorter than the aim, or past it up to
@@ -555,11 +553,11 @@ fn nearest_pause(hops: &Hops, level: f64, target: usize, lo: usize, hi: usize) -
 ///
 /// **The division that was not taken**: cutting a stretch into as many whole pieces as the aim
 /// fits into it, so that a stretch 1.5 aims long is read as one piece, was measured at the shipped
-/// aim with the guard held at its aim and under the rule this one replaced — 91 / 169 / 178 wrong
-/// words on the control, the voice-message set and the far field, where dividing by the aim read
-/// 58 / 128 / 171, worse on every source by 33, 41 and 7 words (the figures are from the
-/// conditioning the tree carried before the lift was brought to one level for every input).
-/// Longer pieces are not better readings, so a share stays at most the aim.
+/// aim with the guard held at its aim and under the rule this one replaced — 169 / 178 wrong
+/// words on the voice-message set and the far field, where dividing by the aim read 128 / 171,
+/// worse on both by 41 and 7 words (the figures are from the conditioning the tree carried before
+/// the lift was brought to one level for every input). Longer pieces are not better readings, so a
+/// share stays at most the aim.
 ///
 /// Equal shares are kept, because what they replaced — a run of full pieces and a short
 /// remainder — was answered with nothing. No piece passes [`Cut::longest_piece_samples`]: each
