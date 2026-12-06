@@ -12,6 +12,7 @@
 //! recognition rung with several chunks both take the same front end cut in two
 //! (`GroupFront`): the mel front end and the conv front per window, the encoder tail
 //! and the projector once for a group of windows.
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -2112,17 +2113,19 @@ impl SharedLanes {
 }
 
 /// The one-shot path: any length of 16 kHz mono audio in, its reading out. The input is
-/// cut and read piece by piece on the transcription path's own plan
-/// (`crate::transcribe::read_whole`) — one pass over twenty-six seconds is a loop of
-/// invented words, not a reading — and an input that fits one piece is read by the
-/// single pass exactly as it always was.
-pub fn recognise(pair: &Arc<Pair>, decoder: &Decoder, audio: Vec<f32>) -> Result<Walk> {
+/// conditioned to the product's one level and cut and read piece by piece on the transcription
+/// path's own plan (`crate::transcribe::read_whole`) — one pass over twenty-six seconds is a loop
+/// of invented words, not a reading — and an input that fits one piece is read by the single
+/// pass. The audio is taken as a `Cow`, so a caller holding a whole number of mel hops lends it
+/// and pays only the conditioning's copy; a `Vec` is read in place and pays none.
+pub fn recognise(pair: &Arc<Pair>, decoder: &Decoder, mut audio: Cow<'_, [f32]>) -> Result<Walk> {
     let frames = audio.len() / graphs::MEL_HOP;
     if frames == 0 {
         bail!("the audio gave no speech");
     }
-    let mut audio = audio;
-    audio.truncate(frames * graphs::MEL_HOP);
+    if audio.len() != frames * graphs::MEL_HOP {
+        audio.to_mut().truncate(frames * graphs::MEL_HOP);
+    }
     crate::transcribe::read_whole(pair, decoder, audio)
 }
 

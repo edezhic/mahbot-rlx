@@ -238,8 +238,12 @@ fn what_the_lower_floor_admits_outside_the_front() {
                 support::prepare_speech(&mut audio);
                 let walk = |floor: usize| {
                     at_floor(floor, || {
-                        mahbot_inference::listen::recognise(&recognition, &decoder, audio.clone())
-                            .expect("recognising the short input")
+                        mahbot_inference::listen::recognise(
+                            &recognition,
+                            &decoder,
+                            audio.clone().into(),
+                        )
+                        .expect("recognising the short input")
                     })
                 };
                 let (hi, lo) = (walk(PARENT_FLOOR), walk(SHIPPED_FLOOR));

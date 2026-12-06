@@ -797,10 +797,11 @@ mahbot-transcription-corpus *ARGS:
 # `CUT_SECONDS`. `MAHBOT_ACCURACY_AIMS`, `MAHBOT_ACCURACY_SHAPES` and
 # `MAHBOT_ACCURACY_SOURCES` select the arms and the sources; the shipped cut is always
 # the first arm, and an aim the ladder cannot serve is named and left out. The target's
-# other two ignored tests are the acceptance surfaces — every pinned recording keeps
-# being read, and an input shorter than the aim still returns its text — so they run
-# with the sweep and read those recordings again; name a test to run one alone, e.g.
-# `just mahbot-transcript-accuracy the_wrong_word`.
+# other three ignored tests are the two acceptance surfaces — every pinned recording
+# keeps being read, and an input shorter than the aim still returns its text — and the
+# per-clip account of the far field's wrong words, which runs only when `MAHBOT_ACCOUNT`
+# is set (and then honours `MAHBOT_ACCURACY_SOURCES` like the sweep). Name a test to run
+# one alone, e.g. `just mahbot-transcript-accuracy the_wrong_word`.
 mahbot-transcript-accuracy *ARGS:
     cargo test --release -p mahbot-inference --features hand-run \
         --test transcript_accuracy -- --ignored --nocapture --test-threads=1 {{ARGS}}

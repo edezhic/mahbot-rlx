@@ -79,7 +79,7 @@ pub const HANGOVER_HOPS: usize = 25;
 pub const FRAME_RUNGS: [usize; 6] = [128, 256, 384, 512, 640, 768];
 /// The length every cut aims at, in seconds: a stretch of speech longer than it is divided into
 /// the **fewest equal pieces whose even share respects it**, so pieces are typically shorter than
-/// the aim — the shipped row's medians are 0.58–0.80 of it — and a cut moves a share by up to
+/// the aim — the shipped row's medians are 0.58–0.82 of it — and a cut moves a share by up to
 /// [`PAUSE_REACH_HOPS`] each way, so a piece can run past the aim, up to the bound
 /// `Cut::longest_piece_samples` holds it to (6.02 s at a 5 s aim) and no further. That is why
 /// the accuracy measurement reports the median piece beside every arm, per source: the aim
@@ -93,20 +93,20 @@ pub const FRAME_RUNGS: [usize; 6] = [128, 256, 384, 512, 640, 768];
 ///
 /// | arm | control (367 words) | voice messages (726) | far field (424) |
 /// |---|---|---|---|
-/// | 7 s, one-sided | 6.1 s · 93 | 4.1 s · 155 | 2.9 s · 178 |
-/// | 7 s, two-sided | 6.0 s · 94 | 4.0 s · 148 | 2.9 s · 178 |
-/// | 6 s, one-sided | 5.2 s · 78 | 3.6 s · 147 | 2.9 s · 177 |
-/// | 6 s, two-sided | 5.2 s · 82 | 3.6 s · 138 | 2.9 s · 174 |
-/// | 5 s, one-sided | 4.0 s · 67 | 3.3 s · 139 | 2.9 s · 173 |
-/// | **5 s, two-sided (shipped)** | **4.0 s · 56** | **3.3 s · 132** | **2.9 s · 171** |
-/// | 4 s, one-sided | 3.6 s · 58 | 2.8 s · 140 | 2.7 s · 163 |
-/// | 4 s, two-sided | 3.6 s · 49 | 2.8 s · 137 | 2.6 s · 155 |
-/// | 3 s, one-sided | 2.7 s · 63 | 2.4 s · 141 | 2.2 s · 144 |
-/// | 3 s, two-sided | 2.7 s · 54 | 2.4 s · 148 | 2.2 s · 142 |
-/// | 2 s, one-sided | 1.8 s · 73 | 1.7 s · 170 | 1.5 s · 161 |
-/// | 2 s, two-sided | 1.9 s · 70 | 1.8 s · 162 | 1.7 s · 151 |
-/// | 1 s, one-sided | 0.9 s · 160 | 0.8 s · 380 | 0.8 s · 275 |
-/// | 1 s, two-sided | 0.9 s · 123 | 1.0 s · 344 | 0.9 s · 215 |
+/// | 7 s, one-sided | 6.1 s · 67 | 4.1 s · 127 | 3.0 s · 149 |
+/// | 7 s, two-sided | 6.0 s · 62 | 4.2 s · 114 | 3.0 s · 149 |
+/// | 6 s, one-sided | 5.2 s · 69 | 3.6 s · 132 | 3.0 s · 151 |
+/// | 6 s, two-sided | 5.2 s · 71 | 3.6 s · 118 | 3.0 s · 145 |
+/// | 5 s, one-sided | 4.2 s · 59 | 3.4 s · 123 | 2.9 s · 150 |
+/// | **5 s, two-sided (shipped)** | **4.1 s · 46** | **3.4 s · 113** | **2.9 s · 139** |
+/// | 4 s, one-sided | 3.7 s · 43 | 2.9 s · 125 | 2.6 s · 151 |
+/// | 4 s, two-sided | 3.7 s · 42 | 2.9 s · 130 | 2.7 s · 132 |
+/// | 3 s, one-sided | 2.8 s · 64 | 2.3 s · 130 | 2.2 s · 141 |
+/// | 3 s, two-sided | 2.7 s · 54 | 2.4 s · 144 | 2.3 s · 127 |
+/// | 2 s, one-sided | 1.8 s · 72 | 1.7 s · 176 | 1.5 s · 168 |
+/// | 2 s, two-sided | 1.9 s · 63 | 1.8 s · 156 | 1.7 s · 144 |
+/// | 1 s, one-sided | 0.9 s · 164 | 0.8 s · 372 | 0.8 s · 264 |
+/// | 1 s, two-sided | 0.9 s · 122 | 1.0 s · 324 | 1.0 s · 219 |
 ///
 /// Every median is at or below its aim, which is what the aim bounding the share means (the
 /// 1 s arm's voice-message cell prints 1.0 s because the median rounds up to it). The far
@@ -114,19 +114,20 @@ pub const FRAME_RUNGS: [usize; 6] = [128, 256, 384, 512, 640, 768];
 /// back whole, and the ten of 63 longer than 5 s (two longer than 7 s, the longest 14.89 s)
 /// are cut. Its median piece is 2.9 s there, below the clips' own median because a piece is
 /// the clip's speech rather than the clip; from 4 s down the aim cuts more of them, and the
-/// two-sided cut's median falls from 2.6 s at 4 s to 0.9 s at 1 s.
+/// two-sided cut's median falls from 2.7 s at 4 s to 1.0 s at 1 s.
 ///
-/// Inside the band the sources disagree: the control reads best at 4 s (49, against 56 at 5 s)
-/// and the voice-message set at 5 s (132, against 137 at 4 s), while the far field keeps falling
-/// to 3 s (142, against 155 at 4 s and 171 at 5 s) — below the band, where the voice-message set
-/// is 16 words worse (148 against 132). The shipped value is the voice-message set's best length
-/// — the realistic material the product is for — so the band's other end costs that set 5 words
-/// and buys the control 7. The band is the product's bound, not a measured optimum, and what it
+/// Inside the band the sources disagree: the control reads best at 4 s (42, against 46 at 5 s)
+/// and the voice-message set at 5 s (113, against 130 at 4 s), while the far field keeps falling
+/// to 3 s (127, against 132 at 4 s and 139 at 5 s) — below the band, where the voice-message set
+/// is 31 words worse (144 against 113). The shipped value is the voice-message set's best length
+/// — the realistic material the product is for — so the band's other end costs that set 17 words
+/// and buys the control 4. The band is the product's bound, not a measured optimum, and what it
 /// costs is stated rather than hidden.
 ///
-/// **The table is measured under the pause rule** (`divide`): the sweep that chose the aim ran
-/// with the cut landing on the quietest hop, so most cells moved when the cut learned to look for
-/// a pause, and only arms of one table compare with each other.
+/// **The table is measured under the pause rule** (`divide`), and the rule the tree shipped
+/// before it — the quietest hop in the half second — runs beside it at the shipped aim;
+/// `divide`'s note states both counts, what each rule costs per source and the cut-quality count
+/// behind it. Only arms of one table compare with each other.
 ///
 /// Every row is today's division at its own aim, so the rows compare with each other; the
 /// division that reads a stretch 1.5 aims long as one piece was measured and not taken, and
@@ -136,11 +137,10 @@ pub const FRAME_RUNGS: [usize; 6] = [128, 256, 384, 512, 640, 768];
 /// second the ladder's top rung admitted, and the transcript is the product's first duty, so
 /// the aim follows the count. `tests/transcript_accuracy.rs` is the measurement.
 ///
-/// The cost is measured, not assumed: under the quietest-hop rule the 7 s → 5 s aim took
-/// `STAND.md`'s 318 s row from 19.51 s cold and 18.86 s warm to 21.73 s / 20.86 s — about a
-/// tenth more on both columns, not the share the piece count suggests, because the encoder is
-/// padding-dominated and the pieces decode in batches. The pause rule's own price is stated with
-/// the rule (`divide`), and the record's current take carries both changes at once.
+/// The cost is measured, not assumed: the 7 s → 5 s aim took `STAND.md`'s 318 s row from 19.51 s
+/// cold and 18.86 s warm to 21.73 s / 20.86 s in the take that measured it — about a tenth more on
+/// both columns, not the share the piece count suggests, because the encoder is
+/// padding-dominated and the pieces decode in batches.
 pub const CUT_SECONDS: usize = 5;
 /// How far a cut may move a piece's even share when it finds no pause (0.5 s): back from the
 /// share always, and past it when [`CUT_TWO_SIDED`] is set. This constant is both the fallback
@@ -157,16 +157,18 @@ pub const PAUSE_REACH_HOPS: usize = 96;
 /// detector's own 256-sample grid; it resolves nothing below about 64 ms in any case).
 pub const PAUSE_MIN_HOPS: usize = 13;
 /// A pause hop's energy as a fraction of its span's own speech level (−20 dB): below it the hop
-/// is silence rather than a word. Relative, because a quiet recording is lifted on the way in
-/// and an absolute level would call a whole quiet recording speech.
+/// is silence rather than a word. Measured against the span, not the input: one input may hold a
+/// loud passage and a quiet one, and an absolute level would call the quiet span's every hop
+/// silence — a pause across the whole of it.
 pub const PAUSE_LEVEL: f64 = 0.1;
 /// Whether the window reaches past a piece's even share as well as back from it. Two-sided, the
 /// cut finds a pause in either direction, and a piece may run past its share by the reach on
 /// either side (still inside `Cut::longest_piece_samples`).
 ///
 /// The shape is chosen by the same measurement the aim is: [`CUT_SECONDS`]' table carries both
-/// shapes at every aim. Two-sided is better or level on every source at 4 s and at 5 s; it loses
-/// on the control at 6 s and 7 s and on the voice-message set at 3 s.
+/// shapes at every aim. Two-sided is better on every source at 5 s and better or level on the far
+/// field at every aim. It is worse on the voice-message set at 4 s (125 → 130) and 3 s (130 →
+/// 144), and on the control at 6 s (69 → 71); on the control it is better at every other aim.
 pub const CUT_TWO_SIDED: bool = true;
 
 /// The cut and the text guards one recognition call runs.
@@ -282,23 +284,52 @@ const MASK_OVERLAP_SAMPLES: usize = RATE as usize;
 /// 2 MiB default.
 const MASK_STACK_BYTES: usize = 128 * 1024;
 
+/// The gain the detector's input gets on top of the conditioning: the detector reads best at this
+/// level, measured on the far-field clips. The input peaks at three times full scale here, so
+/// [`vad::speech_mask`] clamps the loudest samples while the rest of the signal reaches the
+/// detector's range; whether the clamp is what helps is a guess, not a measurement.
+const DETECTOR_GAIN: f32 = 3.0;
+
+/// The gain the recogniser's pieces get on top of the conditioning: the level the model reads at.
+/// A gain is a constant offset on the log-mel ([`graphs::MelStage`] describes the front end), so
+/// the level the audio arrives at is an input to the reading rather than something the front end
+/// normalises away. Applied to the piece alone, after the plan's boundaries are fixed, so it moves
+/// no mark.
+const RECOGNISER_GAIN: f32 = 3.0;
+
+/// The gain the conditioning applies to `samples`: the input's own peak brought to full scale,
+/// and nothing for a silent input. One scalar over the samples it is given, so applying it once
+/// over a whole input is time-preserving and moves no mark in it.
+///
+/// One peak for every input — attenuating a loud one as well as lifting a quiet one — because the
+/// level the audio arrives at is an input to the reading ([`RECOGNISER_GAIN`]): the model reads at
+/// one level, so every input is brought to it rather than left at its own.
+fn gain(samples: &[f32]) -> f32 {
+    let peak = samples.iter().fold(0f32, |m, v| m.max(v.abs()));
+    if peak > 0.0 { 1.0 / peak } else { 1.0 }
+}
+
 /// One input's per-hop speech mask, on a detector of its own: what the mask thread runs
 /// and what the calling thread runs when there is no thread or no need for one.
 fn mask_of(audio: &[f32]) -> Vec<bool> {
-    vad::speech_mask(audio, &mut earshot::Detector::default())
+    vad::speech_mask(audio, &mut earshot::Detector::default(), DETECTOR_GAIN)
 }
 
-/// The one conditioning an input gets before a cut reads it: a quiet recording is lifted by one
-/// gain over the whole input ([`host::speech_gain`]), so every mark the plan finds stays where it
-/// is. Nothing is trimmed and nothing is dropped — a trim would move every boundary in the file.
-/// `prepare_speech` (the tests' harness) is the single-shot path's conditioning and does drop a
-/// loud pre-roll; that is why the product's path may not reuse it. Returns the gain it applied.
+/// Scales `samples` in place by `by`.
+fn scaled(samples: &mut [f32], by: f32) {
+    samples.iter_mut().for_each(|value| *value *= by);
+}
+
+/// The one conditioning an input gets before a cut reads it: a single gain over the whole input
+/// ([`gain`]), so every mark the plan finds stays where it is. Nothing is trimmed and nothing is
+/// dropped — a trim would move every boundary in the file. Copies the input only when the gain
+/// is not 1.0, and returns the gain it applied.
 fn condition(audio: &mut Cow<'_, [f32]>) -> f32 {
-    let gain = host::speech_gain(audio);
-    if gain != 1.0 {
-        audio.to_mut().iter_mut().for_each(|value| *value *= gain);
+    let by = gain(audio);
+    if by != 1.0 {
+        scaled(audio.to_mut(), by);
     }
-    gain
+    by
 }
 
 /// A span of the analysed input, in samples.
@@ -494,26 +525,28 @@ fn nearest_pause(hops: &Hops, level: f64, target: usize, lo: usize, hi: usize) -
 ///
 /// **Why not the quietest hop everywhere.** In speech the quietest hop is almost never a pause:
 /// it is a stop closure inside a word, deeper than any gap between words. Cutting there tears a
-/// word across two pieces, and a torn word is lost twice. [`cut_quality`] counts a cut as landing
-/// on speech ([`Hops::on_speech`]), and the count per source, at the shipped aim and shape and on
-/// the same audio, is:
+/// word across two pieces, and a torn word is lost twice. [`Plan::quality`] carries how many cuts
+/// land on speech ([`Hops::on_speech`]), and the count per source, at the shipped aim and shape and
+/// on the same audio, is:
 ///
 /// | source | quietest hop | pause |
 /// |---|---|---|
-/// | the control reading (28 cuts) | 11 | 7 |
-/// | the stand's 318 s recording (53) | 18 | 8 |
-/// | the voice-message clips (35) | 23 | 21 |
-/// | the far-field clips (3) | 3 | 3 |
+/// | the control reading (28 cuts) | 11 | 6 |
+/// | the stand's 318 s recording (51) | 16 | 8 |
+/// | the voice-message clips (34) | 23 | 23 |
+/// | the far-field clips (7) | 6 | 5 |
 ///
 /// The clean reading and the long recording are what this moves; the voice-message set holds
-/// few clean pauses to find, and the far-field set is barely cut at all, so its three cuts are a
-/// regression guard that constrains almost nothing.
+/// few clean pauses to find — the detector's own threefold gain marks its pauses as speech often
+/// enough that the fallback finds every cut — and the far-field set is barely cut at all,
+/// so its seven cuts are a regression guard that constrains almost nothing.
 ///
 /// **The product's measure is the wrong words**, and [`CUT_SECONDS`]' table is where they are
 /// counted per source. At the shipped configuration, under the two rules on the same audio: the
-/// control reading 58 → 56, the voice-message clips 128 → 132, the far-field clips 171 → 171. The
-/// clean reading falls by two words of 367 and the realistic set costs four of 726 — a gain on
-/// cuts landing in a pause is not a gain in wrong words, and only the latter is the product's.
+/// control reading 52 → 46, the voice-message clips 111 → 113, the far-field clips 140 → 139.
+/// The clean reading falls by six words of 367, the realistic set costs two of 726, and the far
+/// field falls by one of 424 — the pause rule is a gain in wrong words on the reading and the far
+/// field, and costs the realistic set two.
 ///
 /// The aim is **the most a share may be, not the length a piece is**: a cut moves the share by up
 /// to the reach, so a piece lands shorter than the aim, or past it up to
@@ -524,8 +557,9 @@ fn nearest_pause(hops: &Hops, level: f64, target: usize, lo: usize, hi: usize) -
 /// fits into it, so that a stretch 1.5 aims long is read as one piece, was measured at the shipped
 /// aim with the guard held at its aim and under the rule this one replaced — 91 / 169 / 178 wrong
 /// words on the control, the voice-message set and the far field, where dividing by the aim read
-/// 58 / 128 / 171, worse on every source by 33, 41 and 7 words. Longer pieces are not better
-/// readings, so a share stays at most the aim.
+/// 58 / 128 / 171, worse on every source by 33, 41 and 7 words (the figures are from the
+/// conditioning the tree carried before the lift was brought to one level for every input).
+/// Longer pieces are not better readings, so a share stays at most the aim.
 ///
 /// Equal shares are kept, because what they replaced — a run of full pieces and a short
 /// remainder — was answered with nothing. No piece passes [`Cut::longest_piece_samples`]: each
@@ -607,8 +641,7 @@ fn quietest_hop(hops: &Hops, lo: usize, hi: usize) -> Option<usize> {
 /// One input's cut plan: the detector's mask and the per-hop energy beside it, the speech spans
 /// they mark, and the pieces `cut` divides those spans into. The reading path
 /// ([`CutPlan::with_mask`]), the one-shot path ([`CutPlan::whole`]) and the measurement
-/// ([`cut_quality`]) all plan through here, so the count cannot disagree with the cuts a call
-/// makes.
+/// ([`plan`]) all plan through here, so the count cannot disagree with the cuts a call makes.
 struct CutPlan {
     hops: Hops,
     spans: Vec<Span>,
@@ -617,9 +650,9 @@ struct CutPlan {
 
 impl CutPlan {
     /// The plan of `audio`, whose mask the caller already has: the reading path overlaps the
-    /// detector with the tagger's windows and brings its own, having lifted a quiet recording
-    /// first ([`condition`]) because the detector's per-hop answer can move with the level;
-    /// `read_whole` reads the caller's audio unchanged and so plans it unchanged.
+    /// detector with the tagger's windows and brings its own, having conditioned the input first
+    /// ([`condition`]) because the detector's per-hop answer can move with the level;
+    /// `read_whole` conditions the audio it is given and so plans that.
     fn with_mask(audio: &[f32], mask: Vec<bool>, cut: Cut) -> Self {
         let spans = speech_spans(&mask, audio.len());
         Self::with_spans(audio, mask, spans, cut)
@@ -652,7 +685,7 @@ impl CutPlan {
         }
     }
 
-    /// The plan's cut-quality count, [`cut_quality`]'s answer: the cuts, how many land on speech
+    /// The plan's cut-quality count, the [`Plan::quality`] field: the cuts, how many land on speech
     /// ([`Hops::on_speech`], each span measured against its own level), and the longest piece.
     fn quality(&self) -> CutQuality {
         let mut on_speech = 0;
@@ -687,7 +720,7 @@ impl CutPlan {
 /// inside a pause is further than that from the nearest word, and one in a stop closure is not.
 const CUT_EDGE_HOPS: usize = 2;
 
-/// One input's cut-quality count, and the bound it was counted inside: [`cut_quality`]'s answer.
+/// One input's cut-quality count, and the bound it was counted inside: the [`Plan::quality`] field.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CutQuality {
@@ -700,22 +733,42 @@ pub struct CutQuality {
     pub longest_samples: usize,
 }
 
-/// One input planned under `cut`, with the cut-quality count beside it — the measurement's
-/// window on the plan, for counting the two rules on one tree and the same audio
-/// (`tests/transcript_accuracy.rs`). `audio` is at [`RATE`], as a call receives it.
-///
-/// The input is conditioned exactly as a call conditions it ([`condition`], the same helper the
-/// reading path runs), because the detector's per-hop answer can move with the level. The cut's
-/// own rule is level-free — a pause is measured against its span's own level — so only a gain
-/// other than one costs the copy.
-///
-/// Hidden from the crate's public documentation: like [`Cut`], it is the measurement's hook.
+/// One input's plan without the recogniser: the detector's speech spans, the pieces the cut
+/// divides them into, and the cut-quality count beside them, in samples at [`RATE`]. Hidden
+/// like [`Cut`].
+#[doc(hidden)]
+pub struct Plan {
+    /// The detector's speech spans, in samples.
+    pub spans: Vec<(usize, usize)>,
+    /// The pieces the cut divides them into, in samples.
+    pub pieces: Vec<(usize, usize)>,
+    /// The cut-quality count over the same pieces.
+    pub quality: CutQuality,
+}
+
+/// [`Transcriber::transcribe`]'s own plan for `audio` at [`RATE`] under `cut`, without the
+/// recogniser: the conditioning, the detector's mask, the spans and the cut. The mask is
+/// deterministic, so this reproduces the call's plan exactly — the accuracy measurement's window
+/// on the plan (`tests/transcript_accuracy.rs`); nothing in the product calls it.
 #[doc(hidden)]
 #[must_use]
-pub fn cut_quality(audio: &[f32], cut: Cut) -> CutQuality {
-    let mut audio = Cow::Borrowed(audio);
-    condition(&mut audio);
-    CutPlan::with_mask(&audio, mask_of(&audio), cut).quality()
+pub fn plan(audio: &[f32], cut: Cut) -> Plan {
+    let mut conditioned = Cow::Borrowed(audio);
+    condition(&mut conditioned);
+    let plan = CutPlan::with_mask(&conditioned, mask_of(&conditioned), cut);
+    Plan {
+        spans: plan
+            .spans
+            .iter()
+            .map(|span| (span.start, span.end))
+            .collect(),
+        pieces: plan
+            .pieces
+            .iter()
+            .map(|piece| (piece.start, piece.end))
+            .collect(),
+        quality: plan.quality(),
+    }
 }
 
 /// The regions that tile `[0, samples)` with no hole and no overlap: one region
@@ -1139,32 +1192,12 @@ impl Transcriber {
         sample_rate: u32,
         cut: Cut,
     ) -> Result<Transcription> {
-        if audio.is_empty() {
-            bail!("the input has no samples");
-        }
-        if sample_rate == 0 {
-            bail!("the input declares a zero sample rate, so no mark in it is a time");
-        }
         let samples = audio.len();
-        // Refused before the buffers exist: the 16 kHz length this input will
-        // occupy, which a source far below 16 kHz makes far more than its own count —
-        // and, when it has to be converted, the caller's input at its own rate, which is
-        // not that count at all.
-        let projected = samples.saturating_mul(RATE as usize) / sample_rate as usize;
-        let source = if sample_rate == RATE { 0 } else { samples };
-        self.ceiling(projected, source, 0, None)?;
-        // The audio only has to be copied when it needs converting or lifting:
-        // an hour of 16 kHz input that is already loud enough is read where it is.
-        let converted;
-        let mut audio16: Cow<'_, [f32]> = if sample_rate == RATE {
-            Cow::Borrowed(audio)
-        } else {
-            converted = host::resample(audio, sample_rate, RATE);
-            Cow::Owned(converted)
-        };
-        // Conditioning, once and time-preserving, before anything reads a level from it: a trim
-        // would move every boundary in the file ([`condition`]).
-        let gain = condition(&mut audio16);
+        // The input validated and refused against the ceiling, brought to [`RATE`], then
+        // conditioned: the copy is the conversion when the rate differs and the conditioning
+        // otherwise, and an input already at the peak is read where it is.
+        let mut audio16 = self.resampled(audio, sample_rate)?;
+        let by = condition(&mut audio16);
         let audio16: &[f32] = &audio16;
 
         // The tagger's log-mel and its windows, once each, over the whole input: one
@@ -1327,7 +1360,7 @@ impl Transcriber {
         let out = Transcription {
             sample_rate,
             samples,
-            gain,
+            gain: by,
             regions: retime(merge(regions), sample_rate, samples),
         };
         // The result's contract, checked here rather than only in a debug build: a
@@ -1335,6 +1368,29 @@ impl Transcriber {
         out.check().context("the transcription's own regions")?;
 
         Ok(out)
+    }
+
+    /// The input validated, refused against the run's ceiling before any buffer exists, and
+    /// brought to [`RATE`]: borrowed when it already is, converted otherwise. The conditioning is
+    /// not part of it — [`Transcriber::transcribe_with_cut`] applies it right after this, and
+    /// [`Transcriber::reading_without_spans`] hands the result to [`listen::recognise`], which
+    /// conditions it inside [`read_whole`] — so the conversion is the only copy taken here.
+    fn resampled<'a>(&self, audio: &'a [f32], sample_rate: u32) -> Result<Cow<'a, [f32]>> {
+        if audio.is_empty() {
+            bail!("the input has no samples");
+        }
+        if sample_rate == 0 {
+            bail!("the input declares a zero sample rate, so no mark in it is a time");
+        }
+        let samples = audio.len();
+        let projected = samples.saturating_mul(RATE as usize) / sample_rate as usize;
+        let source = if sample_rate == RATE { 0 } else { samples };
+        self.ceiling(projected, source, 0, None)?;
+        Ok(if sample_rate == RATE {
+            Cow::Borrowed(audio)
+        } else {
+            Cow::Owned(host::resample(audio, sample_rate, RATE))
+        })
     }
 
     /// A WAV file read whole, at [`RATE`], through [`Transcriber::transcribe`] —
@@ -1363,13 +1419,22 @@ impl Transcriber {
         self.transcribe(&audio, RATE)
     }
 
+    /// One input's reading with no detector spans: the one-shot path
+    /// ([`listen::recognise`]) over the conditioning [`Transcriber::transcribe`] applies. The
+    /// accuracy measurement reads a clip both ways, so a word the span path dropped can be shown
+    /// to be in the audio; nothing in the product calls it.
+    #[doc(hidden)]
+    pub fn reading_without_spans(&self, audio: &[f32], sample_rate: u32) -> Result<String> {
+        let audio16 = self.resampled(audio, sample_rate)?;
+        Ok(listen::recognise(&self.pair, &self.decoder, audio16)?.text)
+    }
+
     /// Refuse an input the run cannot hold, naming every figure the sum holds: the
-    /// call's own whole-input buffers (`samples` of f32 audio at [`RATE`], the tagger's
-    /// log-mel over them, and `disk` bytes of the file being read), the input at its own
-    /// rate beside its converted copy while it is converted (`source`, zero when it
-    /// already arrives at [`RATE`]), and what the call runs beside them. Called
-    /// before those buffers are allocated, so an impossible input is a diagnostic rather
-    /// than an allocation the guard stops.
+    /// call's own whole-input buffers (the input it is given, the working copy at
+    /// [`RATE`], the tagger's log-mel over that copy, and `disk` bytes of the file being
+    /// read) and what the call runs beside them. Called before those buffers are
+    /// allocated, so an impossible input is a diagnostic rather than an allocation the
+    /// guard stops.
     fn ceiling(&self, samples: usize, source: usize, disk: u64, path: Option<&Path>) -> Result<()> {
         let need = self.need(samples, source, disk);
         if need > self.ceiling {
@@ -1378,19 +1443,21 @@ impl Transcriber {
         Ok(())
     }
 
-    /// What a whole input of `samples` at [`RATE`] needs of host memory: `samples` of
-    /// f32 audio, the tagger's log-mel over them, and `disk` bytes of file while it is
-    /// read — the whole-input buffers the call holds at once — plus what it runs beside
-    /// them and still holds: the mel's worker stacks and scratch
-    /// ([`Tagger::mel_thread_bytes`]), the mask thread's stack and detector when the
-    /// input is long enough to spawn it, the rotary memo the process keeps
+    /// What a whole input of `samples` at [`RATE`] needs of host memory: the input it is
+    /// given, the working copy the call reads from, the tagger's log-mel over that copy,
+    /// and `disk` bytes of file while it is read — the whole-input buffers the call holds
+    /// at once — plus what it runs beside them and still holds: the mel's worker stacks
+    /// and scratch ([`Tagger::mel_thread_bytes`]), the mask thread's stack and detector
+    /// when the input is long enough to spawn it, the rotary memo the process keeps
     /// ([`host::rope_memo_bytes`]), and the cut plan's per-hop energy and mask, which
     /// live until the call returns (nine bytes a hop, ~0.9 % of the audio's own bytes).
     ///
-    /// `source` is the input's own sample count when it arrives at another rate than
-    /// [`RATE`] (and zero when it is already there): a conversion holds the input at its
-    /// own rate beside the output the `samples` term above already counts, so it adds one
-    /// buffer, not two — a 48 kHz input is three times the audio it becomes.
+    /// The two audio buffers are the input at its own rate and the working copy: the
+    /// conversion's output when `source` is the input's own sample count (it arrives at
+    /// another rate than [`RATE`], so a 48 kHz input holds three times the audio it
+    /// becomes), or the conditioning's copy of the caller's audio when `source` is zero
+    /// (every input is scaled but one already peaking at full scale, so a same-rate input is
+    /// copied whole). The copy is counted either way, the one input that needs none included.
     fn need(&self, samples: usize, source: usize, disk: u64) -> u64 {
         let frames = samples / self.tagger.samples_per_frame().max(1);
         let mask = if samples >= MASK_OVERLAP_SAMPLES {
@@ -1400,8 +1467,9 @@ impl Transcriber {
         };
         // The plan's per-hop energy (`f64`) and the detector's mask (a byte a hop).
         let plan = (samples / HOP_SAMPLES) as u64 * 9;
-        disk.saturating_add(samples as u64 * 4)
-            .saturating_add(source as u64 * 4)
+        let held = if source > 0 { source } else { samples };
+        disk.saturating_add(held as u64 * 4)
+            .saturating_add(samples as u64 * 4)
             .saturating_add(self.tagger.mel_bytes(frames))
             .saturating_add(self.tagger.mel_thread_bytes(samples))
             .saturating_add(mask)
@@ -1445,8 +1513,9 @@ impl Transcriber {
         };
         anyhow::anyhow!(
             "{name} of {:.0} s ({samples} samples at {RATE} Hz) needs ~{} MiB of host memory — \
-             its audio, its tagger log-mel, and the threads, the cut plan and the rotary memo \
-             the call runs beside them{disk}{source} — past the run's {} MiB resident-set ceiling",
+             its audio, the copy it is read from, its tagger log-mel, and the threads, the cut \
+             plan and the rotary memo the call runs beside them{disk}{source} — past the run's \
+             {} MiB resident-set ceiling",
             samples as f64 / f64::from(RATE),
             need / (1024 * 1024),
             self.ceiling / (1024 * 1024),
@@ -1460,36 +1529,45 @@ impl Transcriber {
 /// does not have is the detector's spans, which is why the pieces divide the input rather than
 /// the speech, and the tagger, which is why no region carries a label.
 ///
-/// The detector runs, and only for the cut — and only when there is a cut to place: an input no
-/// longer than the aim is one piece. A pause is the detector's mask and the hops' energy together
-/// ([`nearest_pause`]), so the one-shot path cuts audio with the same rule as the reading path
-/// rather than a second notion of where a pause is. The pass costs ~0.26 ms per second of audio,
-/// nothing beside the pieces it reads. The detector reads the input as it came in, where the
-/// reading path lifts a quiet recording first ([`condition`]): the rule is one, and only the
-/// detector's own answer can differ.
+/// The input is brought to one peak first ([`gain`]), the same gain the
+/// reading path applies, so one recording reads at one level through either entry point. The
+/// detector runs, and only for the cut — and only when there is a cut to place: an input no
+/// longer than the aim is one piece. A pause is the detector's mask and the hops' energy
+/// together ([`nearest_pause`]), so the one-shot path cuts audio with the same rule as the
+/// reading path rather than a second notion of where a pause is. The pass costs ~0.26 ms per
+/// second of audio, nothing beside the pieces it reads.
 ///
 /// A cut input's words are kept only when the guards stand behind them ([`guard`], and a
 /// walk that ran out of its own budget is not a reading either); a piece they refuse
 /// contributes no words, so the reading comes back shorter than the audio rather than
-/// filled with plausible-sounding ones. An input that fits one piece is read by the
-/// single pass exactly as it always was — same graphs, same text, and no guard, because a
-/// piece that short is the reading the caller has always had.
+/// filled with plausible-sounding ones. An input that fits one piece is read through
+/// [`chunk_audio`] as a piece is, so it takes the recogniser's gain exactly as a cut input's
+/// pieces do, and no guard — a piece that short is read whole.
 ///
 /// An input long enough to be cut is read by the product's own piece path ([`read_pieces`]),
 /// rung groups and all: it goes through the grouped encoder tail a transcription's chunks
 /// do, so its reading depends on how many pieces share a rung exactly as a transcription's
-/// does. That is the same dependence the path already had on the cut and on the rung, and no
-/// pinned one-shot reading moved when the grouping landed.
+/// does.
 ///
 /// `audio` must be a whole number of mel hops: a piece is read from exactly `frames ·
 /// MEL_HOP` samples. [`listen::recognise`] truncates to whole hops before calling this.
 pub(crate) fn read_whole(
     pair: &Arc<Pair>,
     decoder: &Decoder,
-    audio: Vec<f32>,
+    mut audio: Cow<'_, [f32]>,
 ) -> Result<listen::Walk> {
+    let _ = condition(&mut audio);
     if audio.len() <= Cut::SHIPPED.aim_samples() {
-        return listen::Clip::once(pair, decoder, frames_of(audio.len()))?.run(audio);
+        let frames = frames_of(audio.len());
+        let piece = chunk_audio(
+            &audio,
+            Span {
+                start: 0,
+                end: audio.len(),
+            },
+            frames,
+        );
+        return listen::Clip::once(pair, decoder, frames)?.run(piece);
     }
     let plan = CutPlan::whole(&audio, Cut::SHIPPED);
     let cap = listen::tail_group()?.0;
@@ -1973,12 +2051,15 @@ fn chunk_frames(chunk: Span) -> Result<usize> {
 }
 
 /// The audio one chunk is recognised from: the samples of `read` (its own, or one of its
-/// pieces), padded to the frame count it is compiled at.
+/// pieces), padded to the frame count it is compiled at, and scaled to the level the recogniser
+/// reads at ([`RECOGNISER_GAIN`]).
 fn chunk_audio(audio: &[f32], read: Span, frames: usize) -> Vec<f32> {
-    pad_to(
+    let mut out = pad_to(
         audio.get(read.start..read.end).unwrap_or(&[]),
         frames * graphs::MEL_HOP,
-    )
+    );
+    scaled(&mut out, RECOGNISER_GAIN);
+    out
 }
 
 /// How long a span of audio is, in seconds: what a chunk's budget and its guard are set from.
@@ -2066,6 +2147,19 @@ fn retime(regions: Vec<Region>, rate: u32, samples: usize) -> Vec<Region> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The conditioning rule: every input is brought to one peak — a quiet one lifted, a loud one
+    /// attenuated — and a silent input is left alone rather than divided by zero.
+    #[test]
+    fn the_conditioning_gain_brings_every_input_to_one_peak() {
+        let quiet = [0.0025, -0.001, 0.001];
+        assert!((gain(&quiet) - 400.0).abs() < 1e-3);
+        let loud = [0.5, -0.25, 0.1];
+        assert!((gain(&loud) - 2.0).abs() < 1e-6);
+        assert_eq!(gain(&[0.0, 0.0]), 1.0);
+        // An input already at the peak is read where it is.
+        assert_eq!(gain(&[1.0, -0.5]), 1.0);
+    }
 
     /// One piece's reading for the language rules below: the language it named and the words
     /// the guards kept of it.

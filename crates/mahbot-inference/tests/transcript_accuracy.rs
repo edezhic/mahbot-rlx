@@ -61,11 +61,21 @@
 //! arm, and [`arms`] says which aims it leaves out and why. Run with
 //! `just mahbot-transcript-accuracy`.
 //!
+//! # The account
+//!
+//! The far field's wrong words, one clip at a time: each clip's reference, what the product
+//! heard, the alignment between them, the clip's own peak, gain, spans and pieces, and every
+//! wrong word's bucket — ours, material or reference — from the listening judgement [`NOT_OURS`]
+//! records. The same audio is read once more with no detector spans, so a word the span path
+//! dropped can be shown to be in it. It transcribes and re-reads all 63 clips, so it is taken only
+//! when `MAHBOT_ACCOUNT` is set; `MAHBOT_ACCURACY_SOURCES` filters it like the sweep, and
+//! `MAHBOT_ACCOUNT_CLIPS` limits it to named clips.
+//!
 //! # The cut
 //!
 //! Every arm also reports the cut-quality count beside its words: how many pieces its division
 //! makes and how many of those cuts land on speech, under the definition
-//! [`transcribe::cut_quality`] states. The `previous` arm — the rule the tree
+//! [`transcribe::Plan::quality`] states. The `previous` arm — the rule the tree
 //! shipped before a cut looked for a pause, the quietest hop in the half second
 //! ([`Cut::quietest_at`]) — runs beside the shipped one, so both are counted on one tree and
 //! the same audio. The seam column below counts a different defect: a word duplicated across a
@@ -169,19 +179,15 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Word-level edit distance: substitutions, deletions and insertions, one each.
-fn wrong_words(reference: &[String], heard: &[String]) -> usize {
-    let mut previous: Vec<usize> = (0..=heard.len()).collect();
-    for (i, want) in reference.iter().enumerate() {
-        let mut current = vec![i + 1; heard.len() + 1];
-        for (j, got) in heard.iter().enumerate() {
-            current[j + 1] = (previous[j + 1] + 1)
-                .min(current[j] + 1)
-                .min(previous[j] + usize::from(want != got));
-        }
-        previous = current;
-    }
-    previous[heard.len()]
+/// Everything a transcription's regions said, as words.
+fn heard_words(out: &transcribe::Transcription) -> Vec<String> {
+    words(
+        &out.regions
+            .iter()
+            .filter_map(|region| region.text.as_deref())
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 fn sha256(path: &Path) -> String {
@@ -319,6 +325,17 @@ fn sources(root: &Path, value: &serde_json::Value) -> Vec<Source> {
     out
 }
 
+/// The installed sources `MAHBOT_ACCURACY_SOURCES` names, and every one when it does not.
+fn selected(installed: Vec<Source>) -> Vec<Source> {
+    match std::env::var("MAHBOT_ACCURACY_SOURCES") {
+        Ok(only) => installed
+            .into_iter()
+            .filter(|source| only.split(',').any(|name| name.trim() == source.name))
+            .collect(),
+        Err(_) => installed,
+    }
+}
+
 /// One entry read at one arm: its reading, the regions it returned, how many were read,
 /// the wrong-word count against its reference span, the seams where a region opens with the
 /// word the one before it ended on — what a seam de-duplication would have to remove — the
@@ -336,20 +353,21 @@ struct Count {
     plan_longest: usize,
 }
 
-fn read_entry(transcriber: &mut Transcriber, entry: &Entry, cut: Cut) -> Count {
+/// An entry's audio as every reading reads it: its file from [`Entry::skip_seconds`] on, at
+/// [`transcribe::RATE`].
+fn load(entry: &Entry) -> Vec<f32> {
     let offset = (entry.skip_seconds * f64::from(transcribe::RATE)).round() as usize;
-    let audio = host::wav_mono_16k(&entry.audio.path.display().to_string(), offset, usize::MAX)
-        .unwrap_or_else(|error| panic!("{}: {error:#}", entry.audio.path.display()));
-    let quality = transcribe::cut_quality(&audio, cut);
+    host::wav_mono_16k(&entry.audio.path.display().to_string(), offset, usize::MAX)
+        .unwrap_or_else(|error| panic!("{}: {error:#}", entry.audio.path.display()))
+}
+
+fn read_entry(transcriber: &mut Transcriber, entry: &Entry, cut: Cut) -> Count {
+    let audio = load(entry);
+    let quality = transcribe::plan(&audio, cut).quality;
     let out = transcriber
         .transcribe_with_cut(&audio, transcribe::RATE, cut)
         .unwrap_or_else(|error| panic!("{}: {error:#}", entry.audio.path.display()));
-    let readings: Vec<&str> = out
-        .regions
-        .iter()
-        .filter_map(|region| region.text.as_deref())
-        .collect();
-    let heard = words(&readings.join(" "));
+    let heard = heard_words(&out);
     let mut seams = 0;
     let mut pieces = Vec::new();
     let mut previous: Option<String> = None;
@@ -362,7 +380,7 @@ fn read_entry(transcriber: &mut Transcriber, entry: &Entry, cut: Cut) -> Count {
         previous = region_words.last().cloned();
     }
     Count {
-        wrong: wrong_words(&entry.reference, &heard),
+        wrong: wrongs(&entry.reference, &heard).len(),
         words: entry.reference.len(),
         regions: out.regions.len(),
         read: out.regions.iter().filter(|region| region.read).count(),
@@ -449,14 +467,7 @@ fn the_wrong_word_count_per_source_and_aim() {
     if model_installed(&root, &value).is_none() {
         return;
     }
-    let installed = sources(&root, &value);
-    let installed: Vec<Source> = match std::env::var("MAHBOT_ACCURACY_SOURCES") {
-        Ok(only) => installed
-            .into_iter()
-            .filter(|source| only.split(',').any(|name| name.trim() == source.name))
-            .collect(),
-        Err(_) => installed,
-    };
+    let installed = selected(sources(&root, &value));
     if installed.is_empty() {
         eprintln!("skip: no accuracy source is installed");
         return;
@@ -603,16 +614,7 @@ fn pinned_recordings_keep_their_readings() {
         let seconds = |out: &transcribe::Transcription| -> f64 {
             out.seconds(read(out).iter().map(|(start, end)| end - start).sum())
         };
-        let heard = |out: &transcribe::Transcription| {
-            words(
-                &out.regions
-                    .iter()
-                    .filter_map(|region| region.text.as_deref())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )
-            .len()
-        };
+        let word_count = |out: &transcribe::Transcription| heard_words(out).len();
         println!(
             "{}: 7 s {} regions ({} read) · {:.1} s read · {} words — shipped {} regions ({} \
              read) · {:.1} s read · {} words",
@@ -620,14 +622,14 @@ fn pinned_recordings_keep_their_readings() {
             old.regions.len(),
             read(&old).len(),
             seconds(&old),
-            heard(&old),
+            word_count(&old),
             new.regions.len(),
             read(&new).len(),
             seconds(&new),
-            heard(&new),
+            word_count(&new),
         );
         assert!(
-            heard(&new) > 0,
+            word_count(&new) > 0,
             "{} came back with no words at the shipped aim",
             recording.path.display()
         );
@@ -690,20 +692,383 @@ fn a_short_input_is_still_read() {
     let out = transcriber
         .transcribe(&audio, transcribe::RATE)
         .expect("a two-second input is transcribed");
-    let heard = out
-        .regions
-        .iter()
-        .filter_map(|region| region.text.as_deref())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let heard = heard_words(&out);
     println!(
-        "two seconds: {} regions, {} read, text={heard:?}",
+        "two seconds: {} regions, {} read, text={:?}",
         out.regions.len(),
-        out.regions.iter().filter(|region| region.read).count()
+        out.regions.iter().filter(|region| region.read).count(),
+        heard.join(" "),
     );
     assert!(
-        !words(&heard).is_empty(),
+        !heard.is_empty(),
         "a two-second input shorter than the {}-second aim came back with no text",
         transcribe::CUT_SECONDS
     );
+}
+
+/// One wrong word, as the alignment paired it: a substitution when it holds both words, a
+/// deletion when only the reference's, an insertion when only the heard one.
+struct Wrong {
+    /// The reference word; `None` for an insertion, which has none.
+    reference: Option<String>,
+    /// The word heard; `None` for a deletion.
+    heard: Option<String>,
+}
+
+impl Wrong {
+    /// What the pairing makes it, for the account's print.
+    fn kind(&self) -> &'static str {
+        match (&self.reference, &self.heard) {
+            (Some(_), Some(_)) => "sub",
+            (Some(_), None) => "del",
+            (None, Some(_)) => "ins",
+            (None, None) => unreachable!("an alignment step pairs at least one word"),
+        }
+    }
+}
+
+/// The wrong words between the reference and a reading, in reading order — this *is* the
+/// alignment, and a matched word is not a wrong word.
+///
+/// Substitutions, deletions and insertions each cost one; ties resolve toward the diagonal and
+/// then the deletion.
+fn wrongs(reference: &[String], heard: &[String]) -> Vec<Wrong> {
+    let (n, m) = (reference.len(), heard.len());
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for j in 0..=m {
+        d[0][j] = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(reference[i - 1] != heard[j - 1]);
+            d[i][j] = (d[i - 1][j - 1] + cost)
+                .min(d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1);
+        }
+    }
+    let (mut i, mut j) = (n, m);
+    let mut steps = Vec::with_capacity(n.max(m));
+    while i > 0 || j > 0 {
+        let diagonal = (i > 0 && j > 0).then(|| {
+            let cost = usize::from(reference[i - 1] != heard[j - 1]);
+            d[i - 1][j - 1] + cost
+        });
+        if diagonal == Some(d[i][j]) {
+            if reference[i - 1] != heard[j - 1] {
+                steps.push(Wrong {
+                    reference: Some(reference[i - 1].clone()),
+                    heard: Some(heard[j - 1].clone()),
+                });
+            }
+            i -= 1;
+            j -= 1;
+        } else if i > 0 && d[i - 1][j] + 1 == d[i][j] {
+            steps.push(Wrong {
+                reference: Some(reference[i - 1].clone()),
+                heard: None,
+            });
+            i -= 1;
+        } else {
+            steps.push(Wrong {
+                reference: None,
+                heard: Some(heard[j - 1].clone()),
+            });
+            j -= 1;
+        }
+    }
+    steps.reverse();
+    steps
+}
+
+/// What a wrong word is: the account's buckets. "Cannot tell" is not one of them — no far-field
+/// word needed it, and a word the audio does not settle stays [`Bucket::Ours`], which is the
+/// account's default.
+#[derive(Clone, Copy)]
+enum Bucket {
+    /// The word is in the audio and we got it wrong.
+    Ours,
+    /// The word's audio is not in the clip: cropped away at the onset, or buried.
+    Material,
+    /// The annotation contradicts the audio: a misspelling, an omission, a truncation.
+    Reference,
+}
+
+impl Bucket {
+    fn name(self) -> &'static str {
+        match self {
+            Bucket::Ours => "ours",
+            Bucket::Material => "material",
+            Bucket::Reference => "reference",
+        }
+    }
+}
+
+/// A tally by bucket: one clip's, or the whole source's.
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    ours: usize,
+    material: usize,
+    reference: usize,
+}
+
+impl Tally {
+    fn add(&mut self, bucket: Bucket) {
+        match bucket {
+            Bucket::Ours => self.ours += 1,
+            Bucket::Material => self.material += 1,
+            Bucket::Reference => self.reference += 1,
+        }
+    }
+
+    fn merge(&mut self, other: Tally) {
+        self.ours += other.ours;
+        self.material += other.material;
+        self.reference += other.reference;
+    }
+}
+
+/// One word the account files as not ours: the clip it is in, the reference word, which
+/// occurrence of that word among the clip's wrong words, and the bucket. The occurrence is what
+/// keeps a word said twice in one clip from taking the bucket at both places.
+struct Filing {
+    clip: usize,
+    word: &'static str,
+    occurrence: usize,
+    bucket: Bucket,
+}
+
+/// The far field's wrong words that are not ours: the annotation contradicts the audio
+/// (`Reference`) or the word's audio is not in the clip (`Material`). Every other wrong word is
+/// ours.
+///
+/// This is the listening judgement behind the account, recorded against the tree it was made on —
+/// not a pin: the account reports an entry that is no longer wrong rather than failing on it.
+/// A word the audio carries is ours even where the alignment paired it into a neighbouring slot
+/// (clip 12's «включи», heard as «ключи», is one misread word rather than a deletion beside a
+/// substitution), and a word the account cannot justify as absent from the audio is ours too — the
+/// whole-clip reading corroborates a judgement, it does not make one, because it drops words it
+/// can hear (clip 0's «афина»).
+const NOT_OURS: &[Filing] = &[
+    Filing {
+        clip: 2,
+        word: "какое",
+        occurrence: 0,
+        bucket: Bucket::Material,
+    },
+    Filing {
+        clip: 18,
+        word: "плпниуется",
+        occurrence: 0,
+        bucket: Bucket::Reference,
+    },
+    Filing {
+        clip: 19,
+        word: "сбер",
+        occurrence: 0,
+        bucket: Bucket::Material,
+    },
+    Filing {
+        clip: 34,
+        word: "в",
+        occurrence: 0,
+        bucket: Bucket::Material,
+    },
+    Filing {
+        clip: 34,
+        word: "чем",
+        occurrence: 0,
+        bucket: Bucket::Material,
+    },
+    Filing {
+        clip: 50,
+        word: "сбер",
+        occurrence: 0,
+        bucket: Bucket::Material,
+    },
+];
+
+/// The bucket of each of a clip's wrong words, in reading order, marking in `seen` the
+/// [`NOT_OURS`] entries the clip's words matched. A word is not ours only where an entry names it
+/// by clip, word and occurrence; an insertion has no reference word and is ours.
+fn buckets(clip: usize, wrong: &[Wrong], seen: &mut [bool]) -> Vec<Bucket> {
+    let mut said: Vec<&str> = Vec::new();
+    wrong
+        .iter()
+        .map(|wrong| {
+            let Some(word) = wrong.reference.as_deref() else {
+                return Bucket::Ours;
+            };
+            let occurrence = said.iter().filter(|said| **said == word).count();
+            said.push(word);
+            let slot = NOT_OURS.iter().position(|filed| {
+                filed.clip == clip && filed.word == word && filed.occurrence == occurrence
+            });
+            slot.map_or(Bucket::Ours, |slot| {
+                seen[slot] = true;
+                NOT_OURS[slot].bucket
+            })
+        })
+        .collect()
+}
+
+/// **The far field's wrong words, one clip at a time.** What each clip's reference says, what the
+/// product heard, the alignment between them, and the clip's own peak, the lift applied to it, and
+/// the spans and pieces its plan produced. Each wrong word is printed with its bucket — ours,
+/// material or reference — and each clip and the source are tallied by bucket. The buckets come
+/// from [`NOT_OURS`], the listening judgement the account rests on: a word there is not ours for a
+/// stated reason, and every other wrong word is ours. Beside each clip the same audio is read once
+/// more with no detector spans ([`Transcriber::reading_without_spans`]), so a word the span path
+/// dropped can be shown to be in the audio.
+///
+/// `MAHBOT_ACCOUNT` asks for it, `MAHBOT_ACCURACY_SOURCES` filters the source like the sweep, and
+/// `MAHBOT_ACCOUNT_CLIPS` limits it to named clips — the whole account transcribes and re-reads
+/// all 63, so it is not paid for by a sweep that did not ask.
+#[test]
+#[ignore = "measures the installed accuracy material; run by hand"]
+fn the_far_field_account() {
+    let _solo = support::solo("transcript accuracy");
+    if std::env::var_os("MAHBOT_ACCOUNT").is_none() {
+        eprintln!("skip: the per-clip account runs when MAHBOT_ACCOUNT is set");
+        return;
+    }
+    let Some(value) = manifest() else {
+        return;
+    };
+    let root = paths::root();
+    if model_installed(&root, &value).is_none() {
+        return;
+    }
+    let source = selected(sources(&root, &value))
+        .into_iter()
+        .find(|source| source.name == "farfield");
+    let Some(source) = source else {
+        eprintln!("skip: the far field source is not installed or not selected");
+        return;
+    };
+    let only: Vec<usize> = std::env::var("MAHBOT_ACCOUNT_CLIPS")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|clip| !clip.trim().is_empty())
+        .map(|clip| {
+            clip.trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("`{}` is not a clip index", clip.trim()))
+        })
+        .collect();
+    assert!(
+        only.iter().all(|clip| *clip < source.entries.len()),
+        "a clip index is past the source's {} clips",
+        source.entries.len()
+    );
+    let mut transcriber =
+        Transcriber::open_product(support::ceiling_mib()).expect("the product's transcriber opens");
+    let mut total = 0usize;
+    let mut words_total = 0usize;
+    let mut totals = Tally::default();
+    let mut seen = vec![false; NOT_OURS.len()];
+    for (index, entry) in source.entries.iter().enumerate() {
+        if !only.is_empty() && !only.contains(&index) {
+            continue;
+        }
+        let audio = load(entry);
+        let peak = audio.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let plan = transcribe::plan(&audio, Cut::SHIPPED);
+        let out = transcriber
+            .transcribe(&audio, transcribe::RATE)
+            .unwrap_or_else(|error| panic!("{}: {error:#}", entry.audio.path.display()));
+        let heard = heard_words(&out);
+        let whole = transcriber
+            .reading_without_spans(&audio, transcribe::RATE)
+            .unwrap_or_else(|error| panic!("{}: {error:#}", entry.audio.path.display()));
+        let whole_words = words(&whole);
+        let wrong = wrongs(&entry.reference, &heard);
+        let seconds =
+            |(start, end): (usize, usize)| (end - start) as f64 / f64::from(transcribe::RATE);
+        let spans: Vec<String> = plan
+            .spans
+            .iter()
+            .map(|span| format!("{:.2}", seconds(*span)))
+            .collect();
+        let pieces: Vec<String> = plan
+            .pieces
+            .iter()
+            .map(|piece| format!("{:.2}", seconds(*piece)))
+            .collect();
+        let unread: Vec<String> = out
+            .regions
+            .iter()
+            .filter(|region| !region.read)
+            .map(|region| {
+                format!(
+                    "{:.2}-{:.2}s {:?}",
+                    out.seconds(region.start),
+                    out.seconds(region.end),
+                    region.label
+                )
+            })
+            .collect();
+        let buckets = buckets(index, &wrong, &mut seen);
+        let mut tally = Tally::default();
+        for bucket in &buckets {
+            tally.add(*bucket);
+        }
+        totals.merge(tally);
+        println!(
+            "clip {index:02} {:.2}s peak={peak:.5} gain={:.1} spans={} [{}] pieces={} [{}] \
+             wrong={}/{} ours={} material={} reference={} heard={}",
+            out.duration_s(),
+            out.gain,
+            plan.spans.len(),
+            spans.join(" "),
+            plan.pieces.len(),
+            pieces.join(" "),
+            wrong.len(),
+            entry.reference.len(),
+            tally.ours,
+            tally.material,
+            tally.reference,
+            heard.len(),
+        );
+        println!("  ref   : {}", entry.reference.join(" "));
+        println!("  heard : {}", heard.join(" "));
+        for (wrong, bucket) in wrong.iter().zip(&buckets) {
+            println!(
+                "  {:<3} [{}] : {} -> {}",
+                wrong.kind(),
+                bucket.name(),
+                wrong.reference.as_deref().unwrap_or("-"),
+                wrong.heard.as_deref().unwrap_or("-")
+            );
+        }
+        if !whole_words.is_empty() {
+            println!("  whole : {}", whole_words.join(" "));
+        }
+        if !unread.is_empty() {
+            println!("  unread: {}", unread.join(" · "));
+        }
+        total += wrong.len();
+        words_total += entry.reference.len();
+    }
+    println!(
+        "far field: {total} wrong of {words_total} words — ours {}, material {}, reference {}",
+        totals.ours, totals.material, totals.reference
+    );
+    // The bucket table is a judgement recorded against this tree, not a pin: a word it files as
+    // not ours that is now read correctly is reported here rather than failing the account, so
+    // an improvement shows up as the improvement it is.
+    let cleared: Vec<String> = NOT_OURS
+        .iter()
+        .zip(&seen)
+        .filter(|(entry, seen)| !**seen && (only.is_empty() || only.contains(&entry.clip)))
+        .map(|(entry, _)| format!("clip {:02} `{}`", entry.clip, entry.word))
+        .collect();
+    if !cleared.is_empty() {
+        println!(
+            "filed as not ours, and no longer wrong: {} — re-read the judgement",
+            cleared.join(", ")
+        );
+    }
 }

@@ -9,8 +9,7 @@
 //! Each is `#[ignore]`d:
 //!
 //! * instrumental music yields no transcribed text;
-//! * a paste onset at a seam lands within one detector hop, and whole-input
-//!   conditioning is time-preserving;
+//! * a paste onset at a seam lands within one detector hop;
 //! * the pinned corpus clip's transcript and digest, reported as a witness;
 //! * the long recordings read through both paths, and neither invents a repetition;
 //! * the synthesis round trip — that the hearing reaches the text's closing words and
@@ -83,10 +82,9 @@ fn instrumental_music_yields_no_transcribed_text() {
     }
 }
 
-/// **A paste onset lands within one detector hop, and conditioning is
-/// time-preserving.** The excerpt is the pinned corpus recording as it is read, trimmed to its
-/// own edges and cut to the detector's hop; four pastes into digital silence,
-/// separated by gaps past the merge gap, are the construction, and their offsets
+/// **A paste onset lands within one detector hop.** The excerpt is the pinned corpus recording
+/// as it is read, trimmed to its own edges and cut to the detector's hop; four pastes into
+/// digital silence, separated by gaps past the merge gap, are the construction, and their offsets
 /// are the truth.
 #[test]
 #[ignore = "needs the models and the pinned corpus; run by hand"]
@@ -184,43 +182,6 @@ fn a_paste_onset_lands_within_one_detector_hop() {
         "{read} of the {} pasted excerpts came back with a transcript",
         truth.len()
     );
-
-    // Conditioning is one gain over the whole input and may not move a boundary:
-    // the same signal at a level the library leaves alone and at the quiet level it
-    // lifts must tile identically.
-    let amplitude = signal
-        .iter()
-        .fold(0f32, |most, value| most.max(value.abs()));
-    let untouched = (host::SPEECH_FLOOR + host::SPEECH_TARGET) / 2.0;
-    let steady_copy: Vec<f32> = signal
-        .iter()
-        .map(|value| value * (untouched / amplitude))
-        .collect();
-    let steady = transcriber
-        .transcribe(&steady_copy, transcribe::RATE)
-        .expect("the steady copy");
-    let bounds = |out: &transcribe::Transcription| {
-        out.regions
-            .iter()
-            .flat_map(|region| [region.start, region.end])
-            .collect::<Vec<usize>>()
-    };
-    let (pasted_bounds, steady_bounds) = (bounds(&pasted), bounds(&steady));
-    let moved = pasted_bounds
-        .iter()
-        .zip(&steady_bounds)
-        .filter(|(pasted, steady)| pasted != steady)
-        .count()
-        + pasted_bounds.len().abs_diff(steady_bounds.len());
-    println!(
-        "boundary gain={:.4} lifted_gain={:.4} moved={moved}",
-        steady.gain, pasted.gain,
-    );
-    assert_ne!(
-        steady.gain, pasted.gain,
-        "both copies conditioned at the same gain, so no level was compared"
-    );
-    assert_eq!(moved, 0, "a gain is time-preserving and moved a boundary");
 }
 
 /// **The pinned corpus clip's transcript and digest, reported as a witness.** The
@@ -251,30 +212,32 @@ fn the_pinned_clip_reads_as_its_witness() {
 /// shipped aim, so a regression fails here because the words changed. Both are the
 /// recogniser's own reading, pinned as it said them — neither is checked against the
 /// recording, so neither is a transcript and neither is known to be closer than the other.
-/// The one-shot path cuts its input with the product's cut, so the pause rule moved the first
-/// of these and not the second: the Portuguese now reads "dedicatória" for "Dedicação",
-/// "livrevox" for "do Librivox" and "Amor de perdição" for "Amor de predição", while the English
-/// passage came back word for word as it was pinned. Which is closer is not known here: this pin
-/// witnesses the output, and `tests/transcript_accuracy.rs` counts the recordings the accuracy
-/// material actually carries.
+/// The one-shot path conditions its input as the product path does, so both read at one level;
+/// the pause rule and the recogniser's gain moved both of these. The Portuguese now reads
+/// "librivox.org" for "librivox.com" and "Amor de Predição" for the second "Amor de Perdição";
+/// the English now reads "let me just hold the" for "they just hold the", "my floor. Right" for
+/// "my far right", "response is yes, you would" for "response. Yes, you would", "Want to accord
+/// and jump to relief" for "Walk to a cord and jump over a leap", and "to that. I don't know" for
+/// "than I do". Which is closer is not known here: this pin witnesses the output, and
+/// `tests/transcript_accuracy.rs` counts the recordings the accuracy material actually carries.
 const LONG_READINGS: &[(&str, usize, &str)] = &[
     (
         stand::RECOGNITION_RECORDING,
         30,
-        "dedicatória e introdução de amor de perdição esta é uma gravação livrevox, todas as \
+        "Dedicatória e introdução de Amor de Perdição. esta é uma gravação livrevox, todas as \
          gravações livrevox estão em domínio público. Para mais informações ou para ser voluntário \
-         Por favor, visite librivox.com. gravado por Sandra Luna, Amor de Perdição de Camilo \
+         Por favor, visite librivox.org. gravado por Sandra Luna, Amor de Predição de Camilo \
          Castelo Branco dedicatória e introdução ao ilustreíssimo",
     ),
     (
         "speech/us-gov/speech-us-gov-0130.wav",
         35,
         "District court judge, confined by the law, to order changes. To to violations that are \
-         recurring, they just hold the. Panel, we'll start at my far right. My assumption is \
-         here. This is the minute your response. Yes, you would. Walk to a cord and jump over a \
-         leap. Is that correct? Yes, sir. Okay, and ma'am. No, I. No, of course, yes. I'd have \
-         to consult with our counsel to give you a better answer than I do. Yes, ma'am. \
-         Quickly, yes, sir. Is because when people have errors on their report.",
+         recurring, let me just hold the. Panel, we'll start at my floor. Right, my assumption is \
+         here. This is the minute your response is yes, you would. Want to accord and jump to \
+         relief? Is that correct? Yes, sir. Okay, and ma'am. No, I. No, of course, yes. I'd have \
+         to consult with our counsel to give you a better answer to that. I don't know. Yes, \
+         ma'am. Quickly, yes, sir. Is because when people have errors on their report.",
     ),
 ];
 
@@ -313,7 +276,7 @@ fn long_recordings_read_through_both_paths() {
             seconds * listen::SAMPLE_RATE as usize,
         )
         .unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
-        let read = listen::recognise(&pair, &decoder, audio.clone())
+        let read = listen::recognise(&pair, &decoder, audio.clone().into())
             .unwrap_or_else(|error| panic!("the one-shot reading of {name}: {error:#}"));
         println!(
             "one-shot {name} seconds={:.2} frames={} prompt={} generated={} truncated={} \

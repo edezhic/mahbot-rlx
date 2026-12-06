@@ -25,6 +25,23 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Changed
 
+- **A recording is read at one level, and the recogniser and the detector each at their own.**
+  The conditioning lifted only a recording quieter than a tenth of full scale, to 0.7, and both
+  engines read at whatever level that left — but the recogniser's log-mel moves with the level
+  the audio arrives at, so a quiet far-field recording was read below the level the model reads
+  at. Every input is now brought to one peak, and the recogniser and the detector each read at
+  their own gain (two private constants in `transcribe`); the one-shot path
+  is conditioned the same way, so a recording reads at one level through either entry point. It
+  costs two things: one whole-input copy and one scalar pass — 19 MiB and a few milliseconds on
+  the 318 s row — and, at the detector's gain, some non-speech that used to read as silence now
+  runs the recogniser; `TRANSCRIPTION-CORPUS.md` shows it directly, two noise clips moving from
+  0.002 to 0.010 and 0.076 s per audio s with their resting GPU from 151 MiB to 1.6–1.7 GiB. It
+  buys a fifth fewer wrong words on the far field (171 → 139 of 424), with the clean reading and
+  the voice-message set down with it;
+  `CUT_SECONDS`' table, `divide`'s counts, `STAND.md` and `TRANSCRIPTION-CORPUS.md` are
+  re-measured. The detector is shared with the wake path only through `vad::is_speech`, whose
+  clamp and threshold are unchanged, and the wake path's own level is untouched.
+
 - **A transcription's cuts land in a pause, not on the quietest instant.** In speech the
   quietest hop is almost never a pause between words — it is a stop closure inside a word,
   deeper than any gap between words — so a cut that maximised quietness tore words across pieces
@@ -155,7 +172,16 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
   line upstream owns — and `scripts/fork-rename.py --check` fails if a sync
   takes upstream's `default` back.
 
+- **`vad::speech_mask` takes the detector's gain, and `listen::recognise` takes its audio as a
+  `Cow`.** The detector reads at a level its caller names rather than at the input's own — an
+  out-of-tree caller of `speech_mask` passes `1.0` for the old behaviour — and the one-shot path
+  conditions the input itself, so a caller that already holds it at whole mel hops lends it
+  instead of copying; a `Vec` converts with `.into()`.
+
 ### Removed
+
+- **`host::speech_gain`, `host::SPEECH_FLOOR` and `host::SPEECH_TARGET`.** The one conditioning
+  rule now lives in `transcribe`.
 
 - The whole-set and per-backend recipes: `build-workspace`, `test-workspace`,
   `lint-workspace`, `ci-workspace`, `ci-rig`, `test-gpu`, `test-vulkan`,

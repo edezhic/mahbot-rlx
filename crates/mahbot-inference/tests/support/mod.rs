@@ -688,9 +688,9 @@ pub struct Answer {
     pub build_ms: f64,
 }
 
-/// One recognition reading over `path`: 16 kHz mono, conditioned the way the one-shot
-/// path takes it. The caller opened the pair and resolved the path, so a failure
-/// here is a broken model or device, not an absent input: it panics, because a
+/// One recognition reading over `path`: 16 kHz mono, its loud non-speech opening dropped. The
+/// one-shot path conditions the level itself. The caller opened the pair and resolved the path,
+/// so a failure here is a broken model or device, not an absent input: it panics, because a
 /// check that cannot run must not report a pass.
 pub fn listen_answer(pair: &std::sync::Arc<Pair>, path: &std::path::Path) -> Answer {
     let decoder = Decoder::from_model(&pair.body)
@@ -702,7 +702,7 @@ pub fn listen_answer(pair: &std::sync::Arc<Pair>, path: &std::path::Path) -> Ans
     )
     .unwrap_or_else(|error| panic!("reading {}: {error:#}", path.display()));
     prepare_speech(&mut audio);
-    let walk = mahbot_inference::listen::recognise(pair, &decoder, audio)
+    let walk = mahbot_inference::listen::recognise(pair, &decoder, audio.into())
         .unwrap_or_else(|error| panic!("recognising {}: {error:#}", path.display()));
     Answer {
         generated: walk.generated,
@@ -733,10 +733,9 @@ pub fn witness_listen(answer: &Answer) -> bool {
     )
 }
 
-/// The one-shot path's conditioning: drop a loud, non-speech opening, then lift a
-/// quiet recording with the crate's one gain rule. Both are time-preserving or
-/// the walk is not of this audio; the product's segmented path conditions the whole
-/// input instead and never reuses this.
+/// Drop a loud, non-speech opening before the one-shot path reads the recording. The path
+/// itself brings the input to the product's peak, so the trim is all this adds; the product's
+/// segmented path never reuses it, because a trim would move every boundary in the file.
 pub fn prepare_speech(audio: &mut Vec<f32>) {
     const WIN: usize = 800;
     const HEAD: usize = 2 * 16_000;
@@ -748,12 +747,6 @@ pub fn prepare_speech(audio: &mut Vec<f32>) {
         let body_rms = body[body.len() / 2];
         if head_rms > 0.01 && head_rms > 4.0 * body_rms {
             audio.drain(..HEAD);
-        }
-    }
-    let gain = mahbot_inference::host::speech_gain(audio);
-    if gain != 1.0 {
-        for value in audio.iter_mut() {
-            *value *= gain;
         }
     }
 }

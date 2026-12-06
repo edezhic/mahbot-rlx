@@ -487,26 +487,6 @@ pub fn wav_header(path: &str) -> Result<(u32, u64)> {
     Ok((layout.rate, layout.frames()))
 }
 
-/// The peak a recording must exceed before it is taken as it is, and the level a
-/// quieter one is lifted to. A recogniser's own front end normalises nothing, so
-/// the crate lifts a quiet recording and leaves a loud one alone.
-pub const SPEECH_FLOOR: f32 = 0.1;
-pub const SPEECH_TARGET: f32 = 0.7;
-
-/// The crate's speech gain for `samples`: [`SPEECH_TARGET`] over the peak of a
-/// recording whose peak is below [`SPEECH_FLOOR`], and 1.0 for anything louder
-/// (or silent). One scalar over the samples it is given, so it is time-preserving
-/// — a caller that applies it once over a whole input moves no mark in it, and
-/// both conditioning paths share the rule rather than restating it.
-pub fn speech_gain(samples: &[f32]) -> f32 {
-    let peak = samples.iter().fold(0f32, |m, v| m.max(v.abs()));
-    if peak > 0.0 && peak < SPEECH_FLOOR {
-        SPEECH_TARGET / peak
-    } else {
-        1.0
-    }
-}
-
 /// The passband edge of a conversion, as a fraction of the output's Nyquist: 7.5 kHz
 /// for a 16 kHz output, with the stopband from 8 kHz.
 const PASSBAND: f64 = 15.0 / 16.0;

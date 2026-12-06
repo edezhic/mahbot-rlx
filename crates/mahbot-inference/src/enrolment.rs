@@ -430,7 +430,7 @@ mod tests {
             let at = index * listen::SCORE_STRIDE_SAMPLES;
             let window = host::wav_mono_16k(&path, at, listen::WINDOW_SAMPLES)
                 .expect("a window of the pinned corpus recording");
-            if !crate::vad::speech_mask(&window, &mut detector)
+            if !crate::vad::speech_mask(&window, &mut detector, 1.0)
                 .iter()
                 .any(|speech| *speech)
             {
