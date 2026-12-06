@@ -5,17 +5,16 @@
 //! single-row integer arm (`gguf_q6k`, `gguf_q8_0`, and the Q4_K arm in `gguf_matmul`)
 //! accumulates with.
 //!
-//! Two spellings of the same arithmetic: `dot16_dotprod` is one `SDOT`, `dot16_wide` two
-//! widening multiplies, two pairwise accumulates and one pairwise add. The second is
-//! written to land in the same four lanes — four consecutive products each — so the two
-//! are interchangeable to the last bit whatever fold the arm applies afterwards, and a
-//! host without the feature renders the same numbers as one with it. Which one runs is a
-//! run-time feature probe (`gguf_matmul::aarch64_has_dotprod`) rather than a build flag.
-//! Each has an `into` form for a caller that already holds the lane set to add to.
+//! Two spellings of the same arithmetic: `dot16_dotprod` is one `SDOT` (the `vdotq_s32`
+//! intrinsic), `dot16_wide` two widening multiplies, two pairwise accumulates and one
+//! pairwise add. The second is written to land in the same four lanes — four
+//! consecutive products each — so the two are interchangeable to the last bit whatever
+//! fold the arm applies afterwards, and a host without the feature renders the same
+//! numbers as one with it. Which one runs is a run-time feature probe
+//! (`gguf_matmul::aarch64_has_dotprod`) rather than a build flag. Each has an `into`
+//! form for a caller that already holds the lane set to add to.
 //!
-//! `SDOT` is written as `asm!` rather than through `vdotq_s32`.
-//!
-//! Worth 1.43x the widening form at a Q6_K head's width — 23.8 against 16.6 GB/s of
+//! Worth ~1.4x the widening form at a Q6_K head's width — 22.6 against 16.6 GB/s of
 //! packed weight per thread on a 4096-row weight (k = 2048, n = 4096), a shape that is
 //! arithmetic-bound rather than stream-bound, which is where the dot wins. The extra
 //! `vpaddq` that gives the widening form `SDOT`'s grouping costs it ~7% there; at pool
@@ -38,23 +37,10 @@ pub(crate) unsafe fn dot16_dotprod(a: int8x16_t, b: int8x16_t) -> int32x4_t {
 /// two and no separate add.
 #[target_feature(enable = "dotprod")]
 #[inline]
-pub(crate) unsafe fn dot16_into_dotprod(
-    mut acc: int32x4_t,
-    a: int8x16_t,
-    b: int8x16_t,
-) -> int32x4_t {
-    // SAFETY: `SDOT` is what the `dotprod` target feature above gates; both operands
-    // are whole 16-byte vectors the caller loaded.
-    unsafe {
-        std::arch::asm!(
-            "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
-            acc = inout(vreg) acc,
-            a = in(vreg) a,
-            b = in(vreg) b,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    acc
+pub(crate) unsafe fn dot16_into_dotprod(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    // `vdotq_s32` is safe given the `dotprod` feature above; an `unsafe` block around
+    // it would be an `unused_unsafe` failure.
+    vdotq_s32(acc, a, b)
 }
 
 /// [`dot16_wide`] accumulated into `acc`, for the same caller as
