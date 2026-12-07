@@ -8,8 +8,9 @@
 //! Every other pin in this crate holds the model's output to itself, or to a reading the tree
 //! pins as the recogniser said it (`product_checks::LONG_READINGS`). This one compares a
 //! reading with what was said, at word level, across a set of sources. Its number is what
-//! chooses [`transcribe::CUT_SECONDS`] and the cut's window shape, and its cut-quality count is
-//! what the rule that places a cut rests on; it is a measurement, not a gate.
+//! chooses [`transcribe::CUT_SECONDS`], the cut's window shape and the level the recogniser
+//! reads at (`transcribe::RECOGNISER_GAIN`), and its cut-quality count is what the rule that
+//! places a cut rests on; it is a measurement, not a gate.
 //!
 //! # The count
 //!

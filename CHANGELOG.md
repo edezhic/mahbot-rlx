@@ -25,6 +25,13 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ### Changed
 
+- **The level the recogniser reads at is measured, and it stays at three.** The gain on every
+  recognition piece was never chosen: the tree shipped three and the reference pipeline applies
+  none. Its wrong-word count was swept on the graphics path with the conditioning, the detector's
+  gain, the cut rule and the guards held fixed, and a level set per piece was measured against one
+  set per recording; the product keeps three, per recording, with no switch selecting another.
+  `transcribe::RECOGNISER_GAIN` carries the curve and the shape comparison.
+
 - **The accuracy measurement covers realistic recordings only.** The nineteenth-century literary
   reading has left it: its recording and its reference text are deleted from the models root, its
   manifest entry and its pinned reading are gone, and its column is out of `CUT_SECONDS`' table.

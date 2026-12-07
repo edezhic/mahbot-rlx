@@ -290,10 +290,80 @@ const MASK_STACK_BYTES: usize = 128 * 1024;
 const DETECTOR_GAIN: f32 = 3.0;
 
 /// The gain the recogniser's pieces get on top of the conditioning: the level the model reads at.
-/// A gain is a constant offset on the log-mel ([`graphs::MelStage`] describes the front end), so
-/// the level the audio arrives at is an input to the reading rather than something the front end
-/// normalises away. Applied to the piece alone, after the plan's boundaries are fixed, so it moves
-/// no mark.
+/// A gain is a constant offset on the log-mel ([`graphs::MelStage`] describes the front end): the
+/// front end takes the power spectrum, so a gain of `g` shifts every bin by `log10(g)/2` of the
+/// two units its `max − 8` clamp spans — 0.24 at three, and on the quietest far-field clip the
+/// conditioning adds six times as much again, 1.68 of the two units in all — and nothing
+/// normalises it away. Applied to the piece alone, after the plan's boundaries are fixed, so it
+/// moves no mark.
+///
+/// **Chosen by a sweep**, not inherited: the wrong-word count per source against this gain, with
+/// the conditioning, [`DETECTOR_GAIN`], the cut rule and the guards held where they ship, on the
+/// graphics path. The count is an integer from a fixed decode on fixed material, so one word
+/// between two points is a real difference. The conditioning has already brought every input's
+/// peak to full scale, so at the recording level the sweep is one uniform offset over the whole
+/// set — the far field's preference below is the model's, not a spread of input levels. Per
+/// source, never pooled (`tests/transcript_accuracy.rs` is the measurement):
+///
+/// | gain | voice messages (726) | far field (424) |
+/// |---|---|---|
+/// | 0.5 | 128 | 152 |
+/// | 0.75 | 125 | 150 |
+/// | 1 | 133 | 149 |
+/// | 1.25 | 132 | 141 |
+/// | 1.5 | 123 | 147 |
+/// | 1.75 | 121 | 151 |
+/// | 2 | 115 | 154 |
+/// | 2.25 | 114 | 147 |
+/// | 2.5 | 112 | 145 |
+/// | 2.75 | 113 | 143 |
+/// | 2.875 | 112 | 140 |
+/// | **3 (shipped)** | **113** | **139** |
+/// | 3.125 | 115 | 141 |
+/// | 3.25 | 116 | 144 |
+/// | 3.375 | 114 | 143 |
+/// | 3.5 | 116 | 144 |
+/// | 4 | 116 | 153 |
+/// | 5 | 111 | 150 |
+/// | 6 | 109 | 159 |
+/// | 8 | 112 | 175 |
+/// | 10 | 115 | 177 |
+/// | 12 | 112 | 199 |
+/// | 16 | 113 | 194 |
+///
+/// The far field is the sensitive source and its minimum is here, bracketed at 2.875 and 3.125.
+/// The voice-message set is flat around it but has a minimum of its own further out, four words
+/// below three at 6 — where the far field is twenty words worse. No other point keeps both
+/// sources at or below the shipped counts, and without the recogniser gain the counts are 133 and
+/// 149 — twenty voice-message and ten far-field words worse than here.
+///
+/// **Set per recording, not per piece.** A piece is lifted by its recording's own peak, so a piece
+/// quieter than its recording reads below the level above. Bringing each piece's own peak to the
+/// same level instead was measured at eight of the sweep's gains, bracketing three:
+///
+/// | gain | voice messages, per recording → per piece | far field, per recording → per piece |
+/// |---|---|---|
+/// | 1.25 | 132 → 131 | 141 → 138 |
+/// | 2.5 | 112 → 112 | 145 → 145 |
+/// | 2.75 | 113 → 116 | 143 → 142 |
+/// | **3 (shipped)** | **113 → 115** | **139 → 139** |
+/// | 3.5 | 116 → 115 | 144 → 145 |
+/// | 4 | 116 → 112 | 153 → 158 |
+/// | 5 | 111 → 105 | 150 → 158 |
+/// | 6 | 109 → 102 | 159 → 160 |
+///
+/// The two policies stay within three words of each other on both sources at every tabulated
+/// point from 1.25 to 3.5, and the shipped point is two voice words worse under per-piece for the
+/// same far field. Above it they trade: 4 to 6 reads the voice messages 4–7 words better and the
+/// far field up to 8 words worse. Per-piece is ahead on both only at 1.25, by one word and three.
+///
+/// On the pinned 318 s recording both policies tile the input into 90 regions and read 70 of
+/// them; a level per piece moves 14 of 692 words and no region boundary, and the 70 pieces it
+/// lifts peak between 0.44 and 0.985 once the recording's own conditioning has run. No published
+/// text exists to say which reading is closer.
+///
+/// The measurement changed nothing: a level per piece does not beat the shipped value, and the
+/// tree keeps this one with no switch, arm or variable selecting another.
 const RECOGNISER_GAIN: f32 = 3.0;
 
 /// The gain the conditioning applies to `samples`: the input's own peak brought to full scale,

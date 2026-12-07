@@ -794,7 +794,8 @@ mahbot-transcription-corpus *ARGS:
 # The one measurement of transcription accuracy: the wrong-word count of each source
 # in the models root's accuracy manifest, per piece aim, with each source's median
 # piece beside it. A measurement, not a gate — its number is what chooses
-# `CUT_SECONDS`. `MAHBOT_ACCURACY_AIMS`, `MAHBOT_ACCURACY_SHAPES` and
+# `CUT_SECONDS`, the cut's window shape and the level the recogniser reads at
+# (`transcribe::RECOGNISER_GAIN`). `MAHBOT_ACCURACY_AIMS`, `MAHBOT_ACCURACY_SHAPES` and
 # `MAHBOT_ACCURACY_SOURCES` select the arms and the sources; the shipped cut is always
 # the first arm, and an aim the ladder cannot serve is named and left out. The target's
 # other three ignored tests are the two acceptance surfaces — every pinned recording
