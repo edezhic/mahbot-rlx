@@ -1113,7 +1113,7 @@ fn grouped_gemm_kernel(scheme_id: u32, device: &wgpu::Device) -> Option<&'static
 /// only on a device that reports the cooperative-matrix feature and passes
 /// `crate::coop_probe` — on DX12, which exposes no cooperative matrices, the
 /// grouped tile is what runs.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum GemmTile {
     Grouped,
     Coop,
@@ -1558,6 +1558,17 @@ struct OutPool(wgpu::Buffer, u64);
 /// memory report counts it rather than understating real usage.
 static OUT_POOL_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Bumped every time the pooled slab is recreated. A cached bind group holds the
+/// buffer it was built against alive, so the setup caches read this to drop the
+/// entries a growth superseded — otherwise a run that grew the pool would keep
+/// every generation of it.
+static OUT_POOL_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// The pooled slab's current generation, for [`GemvSetupCache`].
+fn pooled_out_gen() -> u64 {
+    OUT_POOL_GEN.load(Ordering::Relaxed)
+}
+
 /// Device bytes resident in the pooled GEMM/GEMV output slab (0 until the first
 /// burst of bundled multiplies). Grows to the largest slab requested; never
 /// released, like the rest of the backend's process-global scratch.
@@ -1591,6 +1602,7 @@ fn with_pooled_out_buf<R>(
         });
         *slot = Some(OutPool(buf, need));
         OUT_POOL_BYTES.store(need, Ordering::Relaxed);
+        OUT_POOL_GEN.fetch_add(1, Ordering::Relaxed);
     }
     let OutPool(buf, _) = slot.as_ref().expect("out pool");
     f(buf)
@@ -1714,8 +1726,14 @@ fn encode_out_slab_copy(
 /// lists them), the same route an unjoined call of that shape takes. For a
 /// multi-row Q8_0 call, whose per-row loop carries its one row alone, those same
 /// declines are the *refusal* below instead, its bisect lever
-/// `RLX_WGPU_Q8_0_GEMM_DISABLE` included. Uniforms are unique per dispatch
-/// (`queue.write_buffer` is not ordered inside an encoder the way a dispatch is).
+/// `RLX_WGPU_Q8_0_GEMM_DISABLE` included.
+///
+/// Each dispatch's uniform and bind group come from `cache` when the executable
+/// passes one, so a call encoded before is not prepared again
+/// (`RLX_WGPU_GEMV_POOL=0` rebuilds them). An entry is written once, at the miss
+/// that creates it: `queue.write_buffer` is not ordered inside an encoder the way
+/// a dispatch is, so a record rewritten per dispatch would race the dispatches
+/// already recorded against it.
 ///
 /// This is the entry the run's batch join uses: every dispatch the call issues is
 /// recorded into the pass the run already has open, so a packed multiply no longer
@@ -1803,6 +1821,7 @@ pub fn encode_dequant_matmul_gguf_into_pass(
             w_byte_off,
             out_byte_off,
             GemmTile::Coop,
+            cache,
         )
     {
         note_route(DequantMatmulRoute::Coop);
@@ -1828,6 +1847,7 @@ pub fn encode_dequant_matmul_gguf_into_pass(
             w_byte_off,
             out_byte_off,
             GemmTile::Grouped,
+            cache,
         )
     {
         note_route(DequantMatmulRoute::Grouped);
@@ -2551,7 +2571,7 @@ fn tiled_scheme_ok(scheme_id: u32, k: usize, n: usize) -> bool {
     }
 }
 
-/// Fused multi-row GGUF packed-weight GEMM for Q4_K / Q6_K / Q8_0 into `enc` (no
+/// Fused multi-row GGUF packed-weight GEMM for Q4_K / Q6_K / Q8_0 into `pass` (no
 /// submit), in either tile ([`GemmTile`]).
 ///
 /// [`GemmTile::Grouped`] — the portable one, and the fallback — makes one pass
@@ -2584,6 +2604,9 @@ fn tiled_scheme_ok(scheme_id: u32, k: usize, n: usize) -> bool {
 /// rather than per call, and it is reported by
 /// [`pooled_out_buf_bytes`].
 ///
+/// Each chunk's uniform and bind group come from `cache` when one is passed
+/// ([`gemm_setup_key`]), so the second decode step of a shape prepares nothing.
+///
 /// Returns `false` when the tiled kernel cannot be encoded for this call: the
 /// scheme has no entry point, X spans shards, its window exceeds the binding
 /// limit, `k` is not a whole number of the scheme's own packing blocks
@@ -2609,6 +2632,7 @@ fn encode_dequant_matmul_gguf_gemm_tiled(
     w_byte_off: usize,
     out_byte_off: usize,
     tile: GemmTile,
+    cache: Option<&GemvSetupCache>,
 ) -> bool {
     debug_assert!(
         m > 1,
@@ -2675,9 +2699,18 @@ fn encode_dequant_matmul_gguf_gemm_tiled(
 
     let mut ok = true;
     with_pooled_out_buf(device, out_slab, |out_buf| {
+        // The pool only ever grows, so its capacity identifies the buffer an entry
+        // was built against — see [`gemm_setup_key`].
+        let out_cap = out_buf.size();
         let mut n0 = 0usize;
         while n0 < n {
-            let (w_buf, w_raw) = arena.resolve_w(w_byte_off + (n0 as u64 * row_bytes) as usize);
+            // This chunk's own weight offset — the call's, advanced by the columns
+            // already written. It is what the key names, not the call's: a chunk
+            // stride that is a whole number of alignments (a Q4_K row is 9 of them
+            // at `k % 4096 == 0`) starts every full chunk on the first one's phase,
+            // so a call-level offset would let two chunks share one entry.
+            let w_chunk = w_byte_off + (n0 as u64 * row_bytes) as usize;
+            let (w_buf, w_raw) = arena.resolve_w(w_chunk);
             let w_buf_size = w_buf.size();
             let w0 = w_raw as u64;
             let w_base = (w0 / STORAGE_ALIGN) * STORAGE_ALIGN;
@@ -2765,59 +2798,77 @@ fn encode_dequant_matmul_gguf_gemm_tiled(
                 tail_row: if tail { y_groups - 1 } else { u32::MAX },
                 _p1: 0,
             };
-            let u = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rlx-wgpu dequant_gemm_gguf uniform"),
-                size: std::mem::size_of::<DequantGemmGgufParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            queue.write_buffer(&u, 0, bytemuck::bytes_of(&p));
+            // This dispatch's setup is a function of the schedule, so the frame
+            // after the first reuses the uniform and the bind group instead of
+            // creating, writing and grouping them again.
+            let key = gemm_setup_key(
+                p,
+                tile,
+                scheme_id,
+                x_byte_off as u64,
+                w_chunk as u64,
+                x_size,
+                w_size,
+                out_slab,
+                out_cap,
+            );
+            let pooled = cache.filter(|_| rlx_ir::env::flag_or("RLX_WGPU_GEMV_POOL", true));
+            if !pooled.is_some_and(|c| c.gemm_dispatch(&key, dk, pass, (x_groups, y_groups))) {
+                let u = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("rlx-wgpu dequant_gemm_gguf uniform"),
+                    size: std::mem::size_of::<DequantGemmGgufParams>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                queue.write_buffer(&u, 0, bytemuck::bytes_of(&p));
 
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("rlx-wgpu dequant_gemm_gguf bg"),
-                layout: &dk.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: x_buf,
-                            offset: x_local,
-                            size: wgpu::BufferSize::new(x_size),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: u.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: w_buf,
-                            offset: w_base,
-                            size: wgpu::BufferSize::new(w_size),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        // Only this chunk's slab, not the whole pooled buffer:
-                        // the pool is process-global and may be larger than the
-                        // binding limit of the device in play.
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: out_buf,
-                            offset: 0,
-                            size: wgpu::BufferSize::new(out_slab),
-                        }),
-                    },
-                ],
-            });
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("rlx-wgpu dequant_gemm_gguf bg"),
+                    layout: &dk.bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: x_buf,
+                                offset: x_local,
+                                size: wgpu::BufferSize::new(x_size),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: u.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: w_buf,
+                                offset: w_base,
+                                size: wgpu::BufferSize::new(w_size),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            // Only this chunk's slab, not the whole pooled buffer:
+                            // the pool is process-global and may be larger than the
+                            // binding limit of the device in play.
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: out_buf,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(out_slab),
+                            }),
+                        },
+                    ],
+                });
 
-            {
                 pass.set_pipeline(&dk.pipeline);
                 pass.set_bind_group(0, &bg, &[]);
                 pass.dispatch_workgroups(x_groups, y_groups, 1);
-                if tail {
-                    note_coop_tail();
+                if let Some(cache) = pooled {
+                    cache.gemm_insert(key, u, bg);
                 }
+            }
+            if tail {
+                note_coop_tail();
             }
 
             // Slab rows are [m, n_chunk]; this chunk owns arena columns
@@ -3226,7 +3277,7 @@ fn encode_dequant_matmul_gguf_gemv_one_into_out(
         );
         let pooled = cache.filter(|_| rlx_ir::env::flag_or("RLX_WGPU_GEMV_POOL", true));
         if let Some(cache) = pooled {
-            if cache.dispatch(&key, dk, pass, cols_wg, threads_wg, workgroups) {
+            if cache.gemv_dispatch(&key, dk, pass, cols_wg, threads_wg, workgroups) {
                 n0 += n_chunk;
                 continue;
             }
@@ -3283,28 +3334,19 @@ fn encode_dequant_matmul_gguf_gemv_one_into_out(
             pass.dispatch_workgroups(workgroups, 1, 1);
         }
         if let Some(cache) = pooled {
-            cache.insert(key, u, bg);
+            cache.gemv_insert(key, u, bg);
         }
         n0 += n_chunk;
     }
 }
 
-/// Per-executable cache of a one-row multiply's per-dispatch setup.
+/// The key of one one-row dispatch: the record, the arm, then X's, the weight's
+/// and the output's window.
 ///
-/// The uniform record and the bind group are a function of the compiled schedule:
-/// the same step reads and writes the same windows of the same arena every frame,
-/// so after the first frame neither has to be created, written or grouped again.
-/// Measured, that setup is ~5.7 µs an op (`small_step_dispatch_cost`) and a frame
-/// issues ~516 one-row multiplies — ~2.9 ms of a ~63 ms frame, of which the
-/// encode interval exposes ~2 ms.
-///
-/// The key carries the uniform record itself plus the output window's extent, so
-/// a pooled slab the allocator had to grow cannot be served from a stale entry.
-/// What a cached entry must match: the uniform record (which carries the
-/// contraction, the columns, the scheme and the *relative* offsets) plus the
-/// windows the bind group was built from — their buffer-local bases and sizes, and
-/// the output window's. Two calls with one record can still resolve different
-/// windows when their align-down bases differ, so the record alone is not a key.
+/// The record carries the contraction, the columns, the scheme and the
+/// *relative* offsets; the windows the bind group was built from carry the rest.
+/// Two calls with one record can still resolve different windows when their
+/// align-down bases differ, so the record alone is not a key.
 ///
 /// The **arm** is a key element because which entry runs is a live decision
 /// (`RLX_WGPU_GEMV_WIDE`, `_ILP`): the tiled, wide and ILP entries have
@@ -3313,9 +3355,9 @@ fn encode_dequant_matmul_gguf_gemv_one_into_out(
 /// pipeline.
 ///
 /// Buffer *identity* is not a key element: the cache lives on one compile's arena
-/// and weight buffers, and a lazy recompile replaces the arena — the rebind takes
-/// the fresh, empty cache with it — while the one buffer that can change inside
-/// one compile, the pooled output slab, is keyed by its size.
+/// and weight buffers, and a lazy recompile replaces them — the rebind takes the
+/// fresh, empty cache with it — while the one buffer that can change inside one
+/// compile, the pooled output slab, is keyed by its size.
 pub type GemvSetupKey = (DequantGemvGgufParams, u32, u64, u64, u64, u64, u64, u64);
 
 /// The key of one one-row dispatch: the record, the arm, then X's, the weight's
@@ -3330,17 +3372,123 @@ fn gemv_setup_key(
     (p, arm, x.0, x.1, w.0, w.1, out.0, out.1)
 }
 
+/// The key of one multi-row dispatch.
+///
+/// The record carries the shape, the relative offsets, the split geometry and
+/// the cooperative tile's tail row. It does *not* carry the scheme (the one-row
+/// record does), and the two tiles can produce a byte-identical record — both
+/// bind the same four entries — so the tile and the scheme are terms of their
+/// own: `RLX_WGPU_GEMM_COOP_DISABLE` and `_TAIL_DISABLE` are read where the
+/// multiply is encoded, so a flip between two runs of one compiled executable
+/// changes which kernel a record belongs to.
+///
+/// The two operands' **absolute** offsets stand in for buffer identity, which the
+/// record's relative ones cannot: a window is `resolve_act`/`resolve_w` of one, so
+/// while the buffers behind the arena stay put — a parked weight and an arena one
+/// at one local base do not agree, and are told apart here — calls that agree on
+/// the offset resolve the same buffer. Only `share_weights_from` swaps a weight
+/// buffer at unchanged offsets, and it does so on an executable whose cache is
+/// still empty, so the cache never outlives the mapping it was filled against.
+/// The weight's term is the *chunk's* offset, not the call's, because the record
+/// only holds the chunk's phase within its align-down window and two chunks of one
+/// call can share it (see the encoder's `w_chunk`).
+///
+/// The windows the bind group was built from carry the rest: both operands', the
+/// output slab's, and the pooled buffer's capacity — the pool only grows, so a
+/// capacity that changed is a different buffer, and a smaller slab requested after
+/// it grew must not be served from an entry built against the old one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GemmSetupKey {
+    p: DequantGemmGgufParams,
+    tile: GemmTile,
+    scheme_id: u32,
+    x_byte_off: u64,
+    w_chunk_off: u64,
+    x_size: u64,
+    w_size: u64,
+    out_slab: u64,
+    out_cap: u64,
+}
+
+/// The key of one multi-row dispatch: the record, the tile, the scheme, both
+/// operands' absolute offsets and bound window sizes, and the output's window
+/// and pooled capacity.
+#[allow(clippy::too_many_arguments)]
+fn gemm_setup_key(
+    p: DequantGemmGgufParams,
+    tile: GemmTile,
+    scheme_id: u32,
+    x_byte_off: u64,
+    w_chunk_off: u64,
+    x_size: u64,
+    w_size: u64,
+    out_slab: u64,
+    out_cap: u64,
+) -> GemmSetupKey {
+    GemmSetupKey {
+        p,
+        tile,
+        scheme_id,
+        x_byte_off,
+        w_chunk_off,
+        x_size,
+        w_size,
+        out_slab,
+        out_cap,
+    }
+}
+
+/// Per-executable cache of a packed multiply's per-dispatch setup.
+///
+/// The uniform record and the bind group are a function of the compiled schedule:
+/// the same step reads and writes the same windows of the same arena every frame,
+/// so after the first frame neither has to be created, written or grouped again.
+/// Measured, that setup is ~5.7 µs an op (`small_step_dispatch_cost`); a frame
+/// issues ~516 one-row multiplies — ~2.9 ms of a ~63 ms frame, of which the
+/// encode interval exposes ~2 ms — and a decode step ~141 multi-row ones.
+///
+/// One map per arm: the one-row loop keys by `gemv_setup_key`, the multi-row
+/// tile by `gemm_setup_key`. Both are served on the key alone, so a term the
+/// bind group was built from that is missing from a key is a stale bind group,
+/// which this driver accepts silently.
+///
+/// Neither map is capped: a schedule's dispatch shapes are finite, so the entries
+/// reach a resting count and stop. That is a few thousand 32 B uniforms and their
+/// groups — a fraction of a MiB, against milliseconds a frame. What *is* bounded
+/// is the pooled slab they can pin: an entry holds the buffer it was built against
+/// alive, so both maps are dropped when the pool is recreated (its generation is
+/// what `follow_pool` reads), leaving at most the current generation behind.
 #[derive(Default)]
 pub struct GemvSetupCache {
     slots:
         std::sync::Mutex<std::collections::HashMap<GemvSetupKey, (wgpu::Buffer, wgpu::BindGroup)>>,
+    gemm:
+        std::sync::Mutex<std::collections::HashMap<GemmSetupKey, (wgpu::Buffer, wgpu::BindGroup)>>,
+    /// The pooled slab's generation the two maps were filled at.
+    pool_gen: std::sync::atomic::AtomicU64,
 }
 
 impl GemvSetupCache {
+    /// Drop every entry when the pooled slab was recreated since the last call: the
+    /// entries built against it name its capacity and cannot be hit again, and the
+    /// bind group is the only thing keeping that buffer resident. The arena-window
+    /// entries go with them and are rebuilt — a pool growth is a handful per run.
+    fn follow_pool(&self) {
+        let generation = pooled_out_gen();
+        if self
+            .pool_gen
+            .swap(generation, std::sync::atomic::Ordering::Relaxed)
+            != generation
+        {
+            self.slots.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.gemm.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
     /// Dispatch from the cache when this exact call was encoded before. The arm
     /// is the key's own (`key.1`), so the record the setup was built for and the
     /// one the shape reports cannot disagree.
-    fn dispatch(
+    fn gemv_dispatch(
         &self,
         key: &GemvSetupKey,
         kernel: &Kernel,
@@ -3349,6 +3497,7 @@ impl GemvSetupCache {
         threads_wg: u32,
         workgroups: u32,
     ) -> bool {
+        self.follow_pool();
         let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         let Some((_, bg)) = slots.get(key) else {
             return false;
@@ -3360,10 +3509,35 @@ impl GemvSetupCache {
         true
     }
 
-    fn insert(&self, key: GemvSetupKey, uniform: wgpu::Buffer, bg: wgpu::BindGroup) {
+    fn gemv_insert(&self, key: GemvSetupKey, uniform: wgpu::Buffer, bg: wgpu::BindGroup) {
         // A poisoned lock is a fault elsewhere, not a reason to take the process
         // down on every frame after it: the map itself is still sound.
         self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, (uniform, bg));
+    }
+
+    fn gemm_dispatch(
+        &self,
+        key: &GemmSetupKey,
+        kernel: &Kernel,
+        pass: &mut wgpu::ComputePass<'_>,
+        grid: (u32, u32),
+    ) -> bool {
+        self.follow_pool();
+        let gemm = self.gemm.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, bg)) = gemm.get(key) else {
+            return false;
+        };
+        pass.set_pipeline(&kernel.pipeline);
+        pass.set_bind_group(0, bg, &[]);
+        pass.dispatch_workgroups(grid.0, grid.1, 1);
+        true
+    }
+
+    fn gemm_insert(&self, key: GemmSetupKey, uniform: wgpu::Buffer, bg: wgpu::BindGroup) {
+        self.gemm
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, (uniform, bg));
@@ -3561,12 +3735,13 @@ pub fn run_dequant_grouped_matmul_gguf_gpu(
 #[cfg(test)]
 mod tests {
     use super::{
-        DequantGemvGgufParams, GEMV_ILP_MIN_COLS, GEMV_TILED_COLS_PER_WG, GEMV_TILED_THREADS,
-        GEMV_WIDE_COLS_PER_WG, GEMV_WIDE_ILP, GEMV_WIDE_THREADS, GROUPED_ROWS, GROUPED_SPLIT_COLS,
-        GROUPED_STAGE_ELEMS, GROUPED_THREADS, bound_window, chunk_cols, gemv_in_place_out_ok,
-        gemv_one_row_cols_per_chunk, gemv_setup_key, gemv_weight_window, gemv_wide_cols_per_wg_at,
-        gemv_wide_cols_per_wg_for, gemv_wide_enabled, gguf_row_bytes, grouped_chunk_geometry,
-        grouped_cols_per_chunk, in_place_out_span, in_place_window_clear, round16, windows_overlap,
+        DequantGemmGgufParams, DequantGemvGgufParams, GEMV_ILP_MIN_COLS, GEMV_TILED_COLS_PER_WG,
+        GEMV_TILED_THREADS, GEMV_WIDE_COLS_PER_WG, GEMV_WIDE_ILP, GEMV_WIDE_THREADS, GROUPED_ROWS,
+        GROUPED_SPLIT_COLS, GROUPED_STAGE_ELEMS, GROUPED_THREADS, GemmTile, bound_window,
+        chunk_cols, gemm_setup_key, gemv_in_place_out_ok, gemv_one_row_cols_per_chunk,
+        gemv_setup_key, gemv_weight_window, gemv_wide_cols_per_wg_at, gemv_wide_cols_per_wg_for,
+        gemv_wide_enabled, gguf_row_bytes, grouped_chunk_geometry, grouped_cols_per_chunk,
+        in_place_out_span, in_place_window_clear, round16, windows_overlap,
     };
 
     /// The setup cache is served on the key alone — there is no second check at the
@@ -3608,6 +3783,77 @@ mod tests {
             ),
             ("the output's base", gemv_setup_key(p, 2, x, w, (16, 4096))),
             ("the output's size", gemv_setup_key(p, 2, x, w, (0, 8192))),
+        ] {
+            assert_ne!(base, other, "{what} must distinguish two dispatches");
+        }
+    }
+
+    /// The multi-row cache is served on the key alone as well, and its record does
+    /// not carry the scheme while the two tiles can produce a byte-identical one —
+    /// so the tile, the scheme, both operands' offsets (a parked weight and an arena
+    /// one can align down to one local base), both windows, the slab and the pool's
+    /// capacity all have to be in the key. The weight's term is the *chunk's*
+    /// offset, and the constant below is the stride between the two windows the
+    /// device witness (`gguf_matmul_route`) cuts this shape into at a 1 MiB binding
+    /// limit: 454 Q4_K columns of `k = 4096`, 454 × 2304 B = 1 046 016 B, a whole
+    /// number of 256 B alignments — so the second window has the first one's phase
+    /// and size, and only this term tells them apart.
+    #[test]
+    fn the_gemm_setup_key_carries_the_tile_the_scheme_and_every_window() {
+        let p = DequantGemmGgufParams {
+            m: 4,
+            k: 4096,
+            ncols: 908,
+            x_vec4_off: 0,
+            w_byte_off: 0,
+            split: 0,
+            tail_row: u32::MAX,
+            _p1: 0,
+        };
+        let key = |tile, scheme_id, x, w, xs, ws, slab, cap| {
+            gemm_setup_key(p, tile, scheme_id, x, w, xs, ws, slab, cap)
+        };
+        let (x, w) = (0, 0);
+        let (xs, ws, slab, cap) = (65_536, 1_046_016, 14_528, 1 << 20);
+        let base = key(GemmTile::Coop, 12, x, w, xs, ws, slab, cap);
+        for (what, other) in [
+            (
+                "the tile",
+                key(GemmTile::Grouped, 12, x, w, xs, ws, slab, cap),
+            ),
+            (
+                "the scheme",
+                key(GemmTile::Coop, 14, x, w, xs, ws, slab, cap),
+            ),
+            ("the record", {
+                let mut q = p;
+                q.ncols = 2048;
+                gemm_setup_key(q, GemmTile::Coop, 12, x, w, xs, ws, slab, cap)
+            }),
+            (
+                "x's offset",
+                key(GemmTile::Coop, 12, 256, w, xs, ws, slab, cap),
+            ),
+            (
+                "the weight's chunk offset",
+                key(GemmTile::Coop, 12, x, 1_046_016, xs, ws, slab, cap),
+            ),
+            (
+                "x's size",
+                key(GemmTile::Coop, 12, x, w, xs + 16, ws, slab, cap),
+            ),
+            (
+                "the weight's size",
+                key(GemmTile::Coop, 12, x, w, xs, ws - 16, slab, cap),
+            ),
+            (
+                "the slab",
+                key(GemmTile::Coop, 12, x, w, xs, ws, slab + 32, cap),
+            ),
+            (
+                "the pool",
+                key(GemmTile::Coop, 12, x, w, xs, ws, slab, cap * 2),
+            ),
         ] {
             assert_ne!(base, other, "{what} must distinguish two dispatches");
         }

@@ -2256,7 +2256,7 @@ pub struct DequantGemmQ10Params {
 /// entries ignore it. `_p1` is padding: a uniform binding size must be a multiple of
 /// 16 bytes.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq, Eq, Hash)]
 pub struct DequantGemmGgufParams {
     pub m: u32,
     pub k: u32,

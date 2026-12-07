@@ -977,6 +977,44 @@ fn gguf_matmul_routes_are_reported_and_weight_windows_are_chunked() {
         );
     }
 
+    // A chunk stride that is a whole number of 256 B alignments: a Q4_K row at
+    // `k = 4096` is 2304 bytes, nine of them, so every full chunk of the 1 MiB
+    // budget starts on the first chunk's align-down phase and binds a window of the
+    // first chunk's size. That is the one shape where two chunks of one call agree
+    // on everything the record and the windows carry, so it is what tells a setup
+    // key built from the chunk's own weight offset from one built from the call's:
+    // under the latter the second chunk is dispatched against the first's weights,
+    // wrong by O(1) rather than by round-off. Two chunks of 454 columns; a
+    // colliding pair is inside one call, so one run is the witness.
+    {
+        let (scheme, ggml, m, k, n) = (
+            QuantScheme::GgufQ4K,
+            rlx_gguf::GgmlType::Q4K,
+            4usize,
+            4096usize,
+            908usize,
+        );
+        let (g, packed, x) = case(scheme, ggml, m, k, n);
+        rlx_ir::env::set("RLX_WGPU_MAX_BIND_MB", "1");
+        reset_route_counts();
+        let gpu = run(Device::Gpu, g.clone(), &packed, &x);
+        let c = route_counts();
+        let cpu = run(Device::Cpu, g, &packed, &x);
+        rlx_ir::env::unset("RLX_WGPU_MAX_BIND_MB");
+        assert_eq!(
+            (c.grouped, c.per_row),
+            (1, 0),
+            "{scheme:?} m={m} k={k} n={n}: two column chunks are the row-grouped tile: {c:?}"
+        );
+        let max_abs = max_abs_diff(&gpu, &cpu);
+        eprintln!("chunk-aligned-window {scheme:?} m={m} k={k} n={n}: max_abs={max_abs:.6e}");
+        assert!(
+            max_abs <= common::PACKED_BAR,
+            "chunk-aligned-window {scheme:?} m={m} k={k} n={n}: max_abs {max_abs} > {}",
+            common::PACKED_BAR
+        );
+    }
+
     // Accuracy against *today's* path — the same rows computed one at a time, i.e.
     // the m=1 GEMV — under the same chunked-window regime and at the same 1e-2
     // the CPU-parity checks above use. A wrong chunk stride or row tile is O(1)

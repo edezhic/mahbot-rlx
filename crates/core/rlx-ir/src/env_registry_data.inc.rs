@@ -4321,7 +4321,7 @@
     EnvVarEntry {
         name: "RLX_WGPU_GEMV_POOL",
         group: "wgpu",
-        summary: "Reuse a one-row packed multiply's uniform buffer and bind group across frames instead of creating, writing and grouping them every dispatch; 0 rebuilds them each time",
+        summary: "Reuse a packed multiply's uniform buffer and bind group across frames instead of creating, writing and grouping them every dispatch; 0 rebuilds them each time",
         kind: EnvKind::Bool,
         stability: EnvStability::Bisect,
         aliases: &[],

@@ -856,9 +856,10 @@ pub struct WgpuExecutable {
     /// the memory planner pins those packed tensors through graph end (see
     /// `extend_static_weight_pack_liveness`).
     static_once_steps: HashSet<usize>,
-    /// The one-row packed multiply's per-dispatch setup, kept across frames: the
-    /// same step rebuilds the same uniform and bind group every frame otherwise
-    /// (~5.7 µs an op over ~516 ops a frame).
+    /// The packed multiply's per-dispatch setup, kept across frames: the same
+    /// step rebuilds the same uniform and bind group every frame otherwise
+    /// (~5.7 µs an op over ~516 one-row ops a frame, and ~141 multi-row ones a
+    /// decode step).
     gemv_setup: crate::gguf_gpu::GemvSetupCache,
     static_once_done: bool,
     /// Steps the per-binding-ceiling rule routed to the host route. Non-zero
@@ -1207,10 +1208,11 @@ impl WgpuExecutable {
             .collect();
         self.stashed_params
             .retain(|name, _| mirrored.contains(name.as_str()));
-        // The one-row packed multiply's setup cache holds bind groups over this
-        // executable's previous arena, weight buffer and slab; its key carries no
-        // buffer identity, so an entry would dispatch against a dead arena and keep
-        // it alive. The fresh compile's cache is empty.
+        // The packed multiply's setup caches hold bind groups over this
+        // executable's previous arena, weight buffer and slab; their keys name
+        // windows within one compile's arena, not the buffers themselves, so an
+        // entry would dispatch against a dead arena and keep it alive. The fresh
+        // compile's caches are empty.
         self.gemv_setup = fresh.gemv_setup;
 
         self.replay_pending_params();
